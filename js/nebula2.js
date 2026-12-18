@@ -71,14 +71,15 @@ float gas(vec3 p, vec4 B, vec3 sd, vec4 pa, bool fine, out float rs) {
     // Pillars: columns standing on the wall and pointing at the cluster, gathered in groups, each with its own length,
     // closing in a rounded head
     float h = (rs - r) / (.5 * R);
-    float g = pa.g * smoothstep(.3, .6, pa.a), reach = .25 + .35 * pa.b;
-    float col = (g - .69) * 8. - 2.5 * smoothstep(reach * .55, reach, h) - 3. * smoothstep(-.1, -.45, h) + .35 * cell(a) + .2 * cell(b);
+    float g = pa.g * smoothstep(.5, .75, pa.a), reach = .25 + .35 * pa.b;
+    float col = (g - .74) * 8. - 2.5 * smoothstep(reach * .55, reach, h) - 3. * smoothstep(-.1, -.45, h) + .35 * cell(a) + .2 * cell(b);
     f = max(f, col);
     // Dark lanes of dust between the cavities
     if (r > R) {
         vec3 pl = mat3(.8, .36, -.48, -.6, .48, -.64, 0., .8, .6) * p; // turned off the grid, so the noise tile never lines up
         vec4 d1 = noise3(pl * .011 + .37), d2 = noise3(pl * .029 + .4 * (d1.gba - .5) + .61);
-        float lane = 1.2 * (d1.g - .66) + .45 * cell(d2) + .15 * (d2.r - .5) - 1.5 * (1. - smoothstep(1., 1.3, r / R));
+        // from the smooth octave: the cellular ones would make a lattice of round blobs
+        float lane = 2.4 * (d1.r - .58) + .45 * cell(d2) + .15 * (d2.r - .5) - 1.5 * (1. - smoothstep(1., 1.3, r / R));
         f = max(f, lane);
     }
     f -= 2. * smoothstep(.55 * R, .3 * R, r); // the stars' wind has cleared the middle of the cavity
@@ -202,7 +203,7 @@ void main() {
     }
 
     // March only through the slices that are baked
-    float tEnd = 200.;
+    float tEnd = 170.;
     if (rd.z > 1e-4) tEnd = min(tEnd, (zHi - eye.z) / rd.z);
     else if (rd.z < -1e-4) tEnd = min(tEnd, (zLo - eye.z) / rd.z);
     vec3 col = vec3(0.);
@@ -210,17 +211,17 @@ void main() {
     vec3 lastCell = vec3(1e9);
     for (int i = 0; i < 220; i++) {
         if (t > tEnd || T < .01) break;
-        float ds = .35 + .015 * t;
+        float ds = .4 + .02 * t;
         vec3 p = eye + rd * (t + jitter * ds);
         vec4 s = textureLod(vol, coordOf(p), 0.);
         float f = s.r * 2. - 1.;
         // Far from any cloud nothing fine can be missed: step further, and further still outside the cavities
-        if (f < -.5) ds *= s.a < .01 ? 2.5 : 1.6;
+        if (f < -.34) ds *= s.a < .01 ? 2.5 : 1.6;
         float k = 0., kIn = 0.;
         // Far off, a step is longer than a cloud's glowing skin is thick: thicken the skin with the step (and dim it
         // to match) and leave out the finest octave, so distant clouds don't break up into dots
         float wide = max(1., ds / .55);
-        if (f > -.5) { // near a cloud: erode its edge at the fine scales the volume can't hold
+        if (f > -.34) { // near a cloud: erode its edge at the fine scales the volume can't hold
             vec4 n = noise3(p * .3);
             f += .34 * cell(n) + .06 * (n.r - .5);
             if (wide < 2.) {
@@ -431,24 +432,33 @@ function neb2Scale(N, dt) {
     return N.auto;
 }
 
-// Bakes the volume up to the slices the camera will need, at most `max` slices this frame. Returns false while the
-// volume ahead of the camera is still filling.
-function neb2Bake(N, eyeZ, max) {
+// Bakes the volume up to the slices the camera will need, at most `max` slices this frame. While flying, pass `rows`
+// to bake only that many rows of the next four slices each frame, so baking never costs one frame much.
+// Returns false while the volume ahead of the camera is still filling.
+function neb2Bake(N, eyeZ, max, rows) {
     const gl = N.gl, V = NEB2_VOL;
     const target = Math.floor((eyeZ + V.nz * V.vox - V.behind) / V.vox / 4) * 4;
-    if (N.baked === null || target - N.baked > V.nz || target < N.baked - V.nz) N.baked = target - V.nz; // a jump: start over
+    if (N.baked === null || target - N.baked > V.nz || target < N.baked - V.nz) { N.baked = target - V.nz; N.row = 0; } // a jump: start over
     if (N.baked >= target) return true;
     gl.bindFramebuffer(gl.FRAMEBUFFER, N.bakeFb);
     gl.viewport(0, 0, V.nx, V.ny);
     gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]);
-    for (let n = 0; n < max && N.baked < target; n += 4, N.baked += 4) { // four slices per draw, one per attachment
+    if (rows) { gl.enable(gl.SCISSOR_TEST); gl.scissor(0, N.row, V.nx, rows); }
+    for (let n = 0; n < max && N.baked < target; n += 4) { // four slices per draw, one per attachment
         for (let a = 0; a < 4; a++) {
             const layer = (((N.baked + a) % V.nz) + V.nz) % V.nz;
             gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + a, N.vol, 0, layer);
         }
         N.bake({ cells: 0, boxMin: [V.x0, V.y0], dims: [V.nx, V.ny], iz0: N.baked, vox: V.vox });
         gl.drawArrays(gl.TRIANGLES, 0, 3);
+        if (rows) {
+            N.row += rows;
+            if (N.row < V.ny) break;
+            N.row = 0;
+        }
+        N.baked += 4;
     }
+    gl.disable(gl.SCISSOR_TEST);
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     return N.baked >= target;
 }
@@ -485,7 +495,7 @@ function drawNebula2(color) {
         P = { ha: b, o3: b.map(v => 0.4 + 0.6 * v), s2: b.map(v => 0.6 * v), ref: b.map(v => 0.2 + 0.6 * v) };
     }
     const view = neb2Camera(N.t), tanF = Math.tan(0.5 * 60 * Math.PI / 180);
-    neb2Bake(N, view.eye[2], 8);
+    neb2Bake(N, view.eye[2], 4, 20); // four slices every seven frames: far faster than even top speed uses them
     const V = NEB2_VOL;
     const prev = N.seq > 0 && N.prev ? N.prev : { ...view, tanF };
     const write = N.targets[N.seq % 2], read = N.targets[1 - (N.seq % 2)];
