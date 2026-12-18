@@ -1,45 +1,148 @@
 // --- Animation 32: Nebula II ---
-// An endless flight through a chain of star-blown bubbles, the way an HII region looks. At the heart of each bubble
-// sits a cluster of hot stars; their wind has swept the gas into a thin, crumpled shell. The gas is optically thin, so
-// brightness adds up along each ray and the shell glows brightest where we see it edge-on: the folds of the shell
-// become the sharp filaments. The shell is layered like a real one: oxygen teal on the inside, hydrogen red in the
-// middle, sulphur at the outer edge. Dark dust pillars rise from the shell toward the stars, their tips lit by them
-// (ionization fronts), and between the bubbles lie dust lanes and faint threads of gas. The flight path runs through
-// every bubble off-center, so the camera never leaves the nebula. Noise comes from Cloud Lab's tileable volume
-// (vendor/cloud-lab, MIT). Frames accumulate with reprojection, then bloom; bright stars get diffraction spikes.
-// Speed: each ray only shades a bubble along the stretch where it can see its shell, takes longer steps where nothing
-// fine can be missed, and picks the few cluster stars that show at its pixel before marching. Auto resolution lowers the
+// An endless flight through a chain of cavities blown by hot star clusters, the way an HII region looks. Each cluster's
+// light and wind have cleared a cave in the gas; its walls are billowing clouds of gas and dust, with pillars reaching
+// in toward the stars. Built the way Cloud Lab builds its clouds: the gas is baked into a 3D texture ahead of the
+// camera, together with how much starlight reaches each point through the gas in between, so the camera pass only
+// reads that texture and adds fine erosion where a cloud's edge is near. The light makes the forms: cloud faces turned
+// to the stars glow (hydrogen red, sulphur at the outer layers, oxygen teal in the hot gas near the stars), the far
+// sides fall into shadow, and the pillars come out lit at their heads with dark bodies behind. A tunnel along the flight
+// path keeps the camera from flying into a wall. Noise comes from Cloud Lab's tileable volume (vendor/cloud-lab, MIT).
+// Frames accumulate with reprojection, then bloom; bright stars get diffraction spikes. Auto resolution lowers the
 // render size while frames run slow.
 const NEB2_PALETTES = { // emission colors of hydrogen-alpha, oxygen III and sulphur II, and dust-scattered starlight
     natural: { ha: [1.0, 0.1, 0.16], o3: [0.05, 0.75, 0.9], s2: [0.75, 0.05, 0.05], ref: [0.3, 0.45, 1.0] },
     hubble: { ha: [0.95, 0.72, 0.25], o3: [0.1, 0.5, 1.0], s2: [1.0, 0.32, 0.08], ref: [0.45, 0.6, 1.0] },
 };
 const NEB2_SPEED = 2.2; // flight speed, units per second
+// The baked volume: one texel per unit, a box across the flight path that follows its bends (so every cavity fits), and a
+// ring of slices along it (z wraps around)
+const NEB2_VOL = { nx: 168, ny: 140, nz: 224, vox: 1, x0: -84, y0: -70, behind: 24 };
 
-const NEB2_TRACE = `#version 300 es
+// Shared by the bake and the camera pass: the noise, the flight path and where the clusters sit
+const NEB2_COMMON = `
 precision highp float;
 precision highp sampler3D;
 uniform sampler3D cells;
-uniform sampler2D history;
-uniform vec2 res, subpixel;
-uniform vec3 eye, prevEye, cHa, cO3, cS2, cRef;
-uniform mat3 cam, prevCam;
-uniform float tanF, prevTanF, jitterSeq, blend, spikes, exposure;
-out vec4 frag;
-const float GAP = 52.;  // flight distance between bubbles
-const int NB = 5;       // bubbles considered: one behind, the one we are in, three ahead
-const float FAR = 170.; // how far a ray marches
-
+const float GAP = 52.; // flight distance between clusters
 vec4 noise3(vec3 p) { return textureLod(cells, p, 0.); }
 float sat(float x) { return clamp(x, 0., 1.); }
-float ridge(float n, float k) { return sat(1. - abs(n - .5) * k); }
+float cell(vec4 a) { return dot(a.gba, vec3(.64, .265, .095)) - .485; } // billows, as Cloud Lab uses them
 float hash(vec3 p) { p = fract(p * .3183099 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
 vec3 pathAt(float z) { return vec3(14. * sin(z * .011) + 6. * sin(z * .027 + 1.3), 8. * sin(z * .008 + 1.) + 3. * sin(z * .031), z); }
-// Bubble number k: center beside the path (so the path crosses it off-center) and radius in w
+// Cavity number k: center beside the path (so the path crosses it off-center) and radius in w
 vec4 bubbleAt(float k) {
     float a = hash(vec3(k, 1., 7.)) * 6.2832, R = 20. + 12. * hash(vec3(k, 2., 3.)), o = R * (.3 + .25 * hash(vec3(k, 4., 9.)));
     return vec4(pathAt(k * GAP + (hash(vec3(k, 6., 2.)) - .5) * 12.) + vec3(cos(a) * o, sin(a) * o * .8, 0.), R);
 }
+vec3 seedOf(float k) { return vec3(hash(vec3(k, 8., 1.)), hash(vec3(k, 9., 5.)), hash(vec3(k, 3., 8.))) * 7.; }
+float lumOf(float k) { return .8 + .6 * hash(vec3(k, 5., 5.)); }
+`;
+
+// Bakes four slices of the volume per draw: r = the gas (signed, positive inside a cloud, before fine erosion),
+// g = starlight reaching this point through the gas, b = distance from the cluster over the cavity radius, a = the
+// thin glowing gas that fills the cavity
+const NEB2_BAKE = `#version 300 es
+${NEB2_COMMON}
+uniform vec2 boxMin, dims;
+uniform float iz0, vox;
+layout(location = 0) out vec4 o0;
+layout(location = 1) out vec4 o1;
+layout(location = 2) out vec4 o2;
+layout(location = 3) out vec4 o3;
+
+// The gas of cavity B at p. pa is the pillar noise for p's direction from the cluster; fine adds the third octave.
+// rs returns the radius of the cavity's inner wall in that direction.
+float gas(vec3 p, vec4 B, vec3 sd, vec4 pa, bool fine, out float rs) {
+    vec3 v = p - B.xyz;
+    float R = B.w, r = length(v);
+    vec4 m = noise3(v / R * .32 + sd);                            // the cavity's overall shape
+    vec4 a = noise3(p * .042 + .35 * (m.rgb - .5) + sd.zxy);      // billows
+    rs = R * (.8 + .32 * (m.r - .5) + .2 * (a.r - .5));
+    float ro = R * (1.28 + .3 * (m.g - .5));
+    // Dense right at the inner wall, thinning outward into loose clouds
+    float wall = smoothstep(rs - 2., rs + 1., r) * (1. - smoothstep(rs + 1., ro, r));
+    wall *= .55 + .9 * smoothstep(.25, .65, m.b); // thick on some sides, torn open on others
+    float f = 1.15 * wall - .62 + .75 * cell(a) + .3 * (a.g - .5);
+    vec4 b = vec4(.5);
+    if (fine) {
+        b = noise3(p * .11 + .12 * (a.gbr - .5) + sd.yzx);
+        f += .32 * cell(b) + .1 * (b.r - .5);
+    }
+    // Pillars: columns standing on the wall and pointing at the cluster, gathered in groups, each with its own length,
+    // closing in a rounded head
+    float h = (rs - r) / (.5 * R);
+    float g = pa.g * smoothstep(.3, .6, pa.a), reach = .25 + .35 * pa.b;
+    float col = (g - .69) * 8. - 2.5 * smoothstep(reach * .55, reach, h) - 3. * smoothstep(-.1, -.45, h) + .35 * cell(a) + .2 * cell(b);
+    f = max(f, col);
+    // Dark lanes of dust between the cavities
+    if (r > R) {
+        vec3 pl = mat3(.8, .36, -.48, -.6, .48, -.64, 0., .8, .6) * p; // turned off the grid, so the noise tile never lines up
+        vec4 d1 = noise3(pl * .011 + .37), d2 = noise3(pl * .029 + .4 * (d1.gba - .5) + .61);
+        float lane = 1.2 * (d1.g - .66) + .45 * cell(d2) + .15 * (d2.r - .5) - 1.5 * (1. - smoothstep(1., 1.3, r / R));
+        f = max(f, lane);
+    }
+    f -= 2. * smoothstep(.55 * R, .3 * R, r); // the stars' wind has cleared the middle of the cavity
+    // A clear tunnel along the flight path, so the camera never flies into a wall
+    // (its sides as ragged as the clouds, so it doesn't read as a hole cut out of them)
+    f -= 1.3 * smoothstep(7., 2., length(p.xy - pathAt(p.z).xy) + 9. * (a.b - .5) + 4. * (b.g - .5));
+    return f;
+}
+
+vec4 voxel(vec2 ij, float iz) {
+    float z = (iz + .5) * vox;
+    vec3 p = vec3(boxMin + ij * vox + pathAt(z).xy, z);
+    // The cavity this point belongs to
+    float k0 = floor(p.z / GAP + .5), kb = k0, best = 1e9;
+    for (int j = -1; j <= 1; j++) {
+        vec4 bb = bubbleAt(k0 + float(j));
+        float d = length(p - bb.xyz) / bb.w;
+        if (d < best) { best = d; kb = k0 + float(j); }
+    }
+    vec4 B = bubbleAt(kb);
+    vec3 sd = seedOf(kb), v = p - B.xyz;
+    float r = max(length(v), 1e-3), R = B.w, rs;
+    vec4 pa = noise3(v / r * .65 + sd.yxz);
+    float f = gas(p, B, sd, pa, true, rs);
+    // Starlight: march toward the cluster through the gas, as far as the pillar heads (past them the cavity is clear)
+    float len = max(0., r - (rs - .55 * R)), st = len / 10., tau = 0.;
+    vec3 dir = -v / r;
+    for (int i = 0; i < 10; i++) {
+        float rs2, fg = gas(p + dir * st * (float(i) + .5), B, sd, pa, false, rs2);
+        tau += st * smoothstep(-.05, .25, fg);
+    }
+    float q = r / (.55 * R);
+    float light = min(1., exp(-1.4 * tau) * 1.5 / (1. + q * q) * lumOf(kb) * .8);
+    // The thin gas in the cavity glows, brightest toward the stars
+    float haze = (1. - smoothstep(rs - 3., rs + 1., r)) * (.2 + .8 * smoothstep(rs - 2., rs - .55 * R, r)) * sat(.55 + 2. * cell(noise3(p * .06 + sd.xzy)));
+    // Fade out at the sides of the box, where the volume ends
+    vec2 e = abs(ij / dims * 2. - 1.);
+    float edge = smoothstep(.86, .98, max(e.x, e.y));
+    f = mix(f, -1., edge);
+    // The thin gas is lit softly: ionizing light also arrives scattered, so the clouds' shadows in it are faint
+    haze *= min(1., (.35 + .65 * exp(-.5 * tau)) * 1.5 / (1. + q * q) * lumOf(kb) * .8);
+    return vec4(clamp(f * .5 + .5, 0., 1.), light, min(1., r / R * .5), haze * (1. - edge));
+}
+
+void main() {
+    o0 = voxel(gl_FragCoord.xy, iz0);
+    o1 = voxel(gl_FragCoord.xy, iz0 + 1.);
+    o2 = voxel(gl_FragCoord.xy, iz0 + 2.);
+    o3 = voxel(gl_FragCoord.xy, iz0 + 3.);
+}`;
+
+const NEB2_TRACE = `#version 300 es
+${NEB2_COMMON}
+precision highp sampler2D;
+uniform sampler3D vol;
+uniform sampler2D history;
+uniform vec2 res, subpixel, boxMin, boxSize;
+uniform vec3 eye, prevEye, cHa, cO3, cS2, cRef;
+uniform mat3 cam, prevCam;
+uniform float tanF, prevTanF, jitterSeq, blend, spikes, exposure, zLo, zHi, zWrap;
+out vec4 frag;
+const int NB = 5; // clusters considered for their stars: one behind, the one we are in, three ahead
+
+vec3 coordOf(vec3 p) { return vec3((p.xy - pathAt(p.z).xy - boxMin) / boxSize, p.z / zWrap); }
 
 // A star's image at screen offset dl (screen units; px is one pixel): core, halo, and diffraction spikes for bright ones
 vec3 psf(vec2 dl, float px, float lum, vec3 tint) {
@@ -72,11 +175,6 @@ void main() {
     vec3 rd = normalize(cam * vec3(uv * tanF, 1.));
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) + jitterSeq);
 
-    // The bubbles near us, and the stretch of this ray that passes close enough to each to see its shell
-    vec4 B[NB];
-    vec3 seed[NB];
-    float lum[NB];
-    vec2 span[NB];
     // The cluster stars that show at this pixel (at most four, the brightest), with the depth where the ray passes them
     vec4 starT = vec4(1e9);
     vec3 starC[4];
@@ -85,22 +183,15 @@ void main() {
     for (int b = 0; b < NB; b++) {
         float k = k0 + float(b);
         vec4 bb = bubbleAt(k);
-        B[b] = bb;
-        seed[b] = vec3(hash(vec3(k, 8., 1.)), hash(vec3(k, 9., 5.)), hash(vec3(k, 3., 8.))) * 7.;
-        lum[b] = .8 + .6 * hash(vec3(k, 5., 5.));
-        float Rm = 1.4 * bb.w + 4. * (.6 + .05 * bb.w); // the shell reaches no further out than this, halo included
-        vec3 oc = eye - bb.xyz;
-        float tb = dot(oc, rd), disc = tb * tb - dot(oc, oc) + Rm * Rm;
-        span[b] = disc > 0. ? vec2(-tb - sqrt(disc), -tb + sqrt(disc)) : vec2(1e9, -1e9);
+        float L = lumOf(k);
         for (int s = 0; s < 4; s++) {
             vec3 hp = vec3(hash(vec3(k, float(s), 11.)), hash(vec3(k, float(s), 13.)), hash(vec3(k, float(s), 17.))) - .5;
             vec3 sp = bb.xyz + (s == 0 ? vec3(0.) : hp * 6.), sv = (sp - eye) * cam;
             if (sv.z < .1) continue;
-            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * lum[b] : .5 + 1.5 * fract(hp.x * 9.1), vec3(.8, .9, 1.));
+            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * L : .5 + 1.5 * fract(hp.x * 9.1), vec3(.8, .9, 1.));
             float m = max(c.r, max(c.g, c.b)), tc = dot(sp - eye, rd);
             if (m < 2e-3) continue;
-            // keep the four brightest: replace the faintest slot when this one is brighter
-            int lo = 0;
+            int lo = 0; // keep the four brightest: replace the faintest slot when this one is brighter
             float lm = 1e9;
             for (int j = 0; j < 4; j++) {
                 float mj = starT[j] > 1e8 ? -1. : max(starC[j].r, max(starC[j].g, starC[j].b));
@@ -110,105 +201,72 @@ void main() {
         }
     }
 
+    // March only through the slices that are baked
+    float tEnd = 200.;
+    if (rd.z > 1e-4) tEnd = min(tEnd, (zHi - eye.z) / rd.z);
+    else if (rd.z < -1e-4) tEnd = min(tEnd, (zLo - eye.z) / rd.z);
     vec3 col = vec3(0.);
     float T = 1., dw = 0., dsum = 0., t = .2;
     vec3 lastCell = vec3(1e9);
-    bool deep = false;
-    for (int i = 0; i < 200; i++) {
-        if (t > FAR || T < .01) break;
-        float ds = .17 + .014 * t;
-        bool inSpan = false;
-        float nextIn = 1e9;
-        for (int b = 0; b < NB; b++) {
-            inSpan = inSpan || (t >= span[b].x && t <= span[b].y);
-            if (span[b].x > t) nextIn = min(nextIn, span[b].x);
-        }
-        // Longer steps where nothing fine can be missed: between the bubbles, where only lanes and threads lie (but never
-        // past the next shell), and deep inside a bubble, where only its soft inner glow is
-        if (!inSpan) ds = min(ds * 1.8, max(ds, nextIn - t));
-        else if (deep) ds *= 1.6;
-        deep = inSpan;
+    for (int i = 0; i < 220; i++) {
+        if (t > tEnd || T < .01) break;
+        float ds = .35 + .015 * t;
         vec3 p = eye + rd * (t + jitter * ds);
-        vec3 e = vec3(0.);
-        float dust = 0., outside = 1.;
-        for (int b = 0; b < NB; b++) {
-            if (t < span[b].x || t > span[b].y) continue;
-            vec3 v = p - B[b].xyz;
-            float R = B[b].w, r2 = dot(v, v), L = lum[b];
-            e += L * .06 / (r2 + 2.) * cRef; // starlight scattered by fine dust near the cluster
-            float r = sqrt(r2);
-            vec3 dir = v / r, sd = seed[b], q = v / R;
-            // The shell: a sphere crumpled by two octaves of noise, about two units thick, brighter on some sides.
-            // The second octave and the filaments share one lookup.
-            vec4 n1 = noise3(q * .45 + sd), tn = noise3(p * .07 + sd.zxy);
-            float rs = R * (.95 + .55 * (n1.r - .5) + .25 * (tn.b - .5));
-            float W = .6 + .05 * R, x = (r - rs) / W;
-            outside *= smoothstep(1., 4., x);
-            if (x > -6.) deep = false;
-            if (x > 4.) continue; // beyond the halo: nothing more to see of this shell
-            float fil = ridge(tn.r, 5.);
-            if (x > -3.) { // on the shell: crumple the filaments further with a finer octave, so the folds come out sharp
-                vec4 tf = noise3(p * .23 + sd.xzy);
-                float f2 = ridge(tn.r + .22 * (tf.r - .5), 6.);
-                fil = max(f2, fil * .7);
+        vec4 s = textureLod(vol, coordOf(p), 0.);
+        float f = s.r * 2. - 1.;
+        // Far from any cloud nothing fine can be missed: step further, and further still outside the cavities
+        if (f < -.5) ds *= s.a < .01 ? 2.5 : 1.6;
+        float k = 0., kIn = 0.;
+        // Far off, a step is longer than a cloud's glowing skin is thick: thicken the skin with the step (and dim it
+        // to match) and leave out the finest octave, so distant clouds don't break up into dots
+        float wide = max(1., ds / .55);
+        if (f > -.5) { // near a cloud: erode its edge at the fine scales the volume can't hold
+            vec4 n = noise3(p * .3);
+            f += .34 * cell(n) + .06 * (n.r - .5);
+            if (wide < 2.) {
+                vec4 n2 = noise3(p * .8 + .1 * (n.gba - .5));
+                f += .16 * cell(n2) * (2. - wide);
             }
-            float bright = .55 + n1.g;
-            float sh = exp(-x * x) * (.25 + 1.6 * fil * fil) * bright;
-            // Layered like a real shell: teal inside, red in the middle, sulphur at the outer edge
-            vec3 sc = mix(cO3 * 1.1 + .08, cHa, smoothstep(-.7, .5, x));
-            sc = mix(sc, cS2, smoothstep(.6, 2.2, x));
-            float inner = smoothstep(-1., -8., x) * (.004 + .06 / (r2 * .04 + 1.)), halo = x > 0. ? exp(-x * .6) * .012 : 0.;
-            e += L * (sh * .035 * sc + inner * (.3 + 1.4 * fil) * cO3 + halo * cHa * (.5 + fil) * bright);
-            // Dust pillars: columns rising from the inner wall toward the stars, wide at the root and tapering to a lit head.
-            // Their cross-section comes from noise over the direction, so each column points at the cluster.
-            float h = (rs - r) / (.45 * R); // 0 at the wall, 1 at .45 R inside it
-            if (h < 1.3) deep = false;
-            if (h > -.5 && h < 1.1) {
-                vec4 pa = noise3(dir * .6 + sd.yxz);
-                float reach = .5 + .5 * pa.b, hh = max(h, 0.) / reach; // each column has its own length
-                float g = pa.g * smoothstep(.3, .6, pa.a);              // columns gather in groups
-                if (g > .68 && hh < 1.05) {
-                    vec4 pr = noise3(p * .16 + sd.zyx); // lumpy, ragged edges
-                    g += .06 * (pr.r - .5) + .03 * (tn.g - .5);
-                    // nearly even width up the column, flaring at the root and closing in a rounded head
-                    float c1 = sat((hh - .62) / .38), c2 = sat((hh - .48) / .38);
-                    float thr = .795 + .09 * c1 * c1 - .05 * smoothstep(.35, 0., hh), thr2 = .795 + .09 * c2 * c2 - .05 * smoothstep(.49, .14, hh);
-                    float root = smoothstep(-.5, -.1, h);
-                    float dp = smoothstep(thr, thr + .035, g) * root;
-                    float dn = smoothstep(thr2, thr2 + .035, g); // a step closer to the stars
-                    float rim = sat(dp - dn) * 2. + dp * (1. - dp) * 1.5; // the lit head, and the ionized skin along the sides
-                    e += L * rim * (cHa * .9 + cO3 * .2 + .1) * .3 + L * dp * (cHa + .3 * cS2) * .006; // dust glows faintly red too
-                    dust += dp * 1.3 * smoothstep(2., 12., t); // thin out those right in front of us, so we never fly into a black wall
-                }
-            }
+            k = smoothstep(-.04, .22, f);
+            kIn = smoothstep(.15 + .12 * (wide - 1.), .5 + .2 * (wide - 1.), f);
         }
-        if (outside > .02) { // between the bubbles: dust lanes along creases of their own noise, and faint threads of hydrogen
-            vec4 m = noise3(p * .008 + .37);
-            vec4 a = noise3(p * .04 + .12 * (m.gba - .5) + .21), c = noise3(p * .035 + .8 * (m.rgb - .5) + .29);
-            float lane = ridge(a.r, 7.);
-            dust += lane * lane * smoothstep(.45, .7, m.g) * outside * 1.2;
-            e += ridge(c.r, 9.) * smoothstep(.4, .65, m.a) * outside * cHa * .02;
+        if (k > 0. || s.a > .002) {
+            float G = s.g, rr = s.b * 2., near = smoothstep(.5, 5., t);
+            k *= near;
+            // Only the skin of a cloud glows, where the cluster's light ionizes it: oxygen in the hot gas near the stars,
+            // hydrogen at the walls, sulphur in the outer layers. Inside, the dust is dark, but for a little reflected
+            // starlight. The thin gas of the cavity glows softly behind it all.
+            float skin = max(k - kIn * .85, 0.);
+            vec3 lit = mix(cO3 * .8 + .1, cHa, smoothstep(.45, .75, rr));
+            lit = mix(lit, cS2 * 1.2, smoothstep(.95, 1.25, rr) * .6);
+            vec3 hz = mix(cO3, cHa * .6, smoothstep(.4, .9, rr));
+            vec3 e = G * (skin * lit * 1.2 / wide + k * cRef * .012) + k * (cHa * .003 + .001) + s.a * hz * .04;
+            vec3 add = T * e * ds * exp(-.006 * t);
+            col += add;
+            float w = dot(add, vec3(.3, .5, .2));
+            dw += w * t; dsum += w;
+            T *= exp(-(kIn * 2.5 + k * .12) * near * ds); // the glowing skin is thin gas; the dust inside it is what hides things
         }
-        vec3 add = T * e * ds * exp(-.008 * t) * smoothstep(.2, 2., t);
-        col += add;
-        float w = dot(add, vec3(.3, .5, .2));
-        dw += w * t; dsum += w;
-        T *= exp(-dust * ds);
-        // cluster stars, dimmed by the dust in front of them
-        if (any(lessThan(starT, vec4(t + ds)))) for (int s = 0; s < 4; s++) if (starT[s] < t + ds) {
-            col += T * starC[s];
-            starT[s] = 1e9;
+        // cluster stars, dimmed by the clouds in front of them
+        if (any(lessThan(starT, vec4(t + ds)))) for (int j = 0; j < 4; j++) if (starT[j] < t + ds) {
+            vec3 sc = T * starC[j];
+            col += sc;
+            float sw = dot(sc, vec3(.3, .5, .2)) * 4.; // stars count in the depth too, so they don't smear as the view moves
+            dw += sw * starT[j]; dsum += sw;
+            starT[j] = 1e9;
         }
-
         // Field stars: about one in ten cells of a 3-unit grid, drawn once as the ray enters the cell
         vec3 cid = floor(p / 3.);
         if (cid != lastCell) {
             lastCell = cid;
-            if (hash(cid) < .1) {
+            if (hash(cid) < .05) {
                 vec3 sp = (cid + .2 + .6 * vec3(hash(cid + 1.3), hash(cid + 2.7), hash(cid + 5.1))) * 3., sv = (sp - eye) * cam;
                 if (sv.z > .2) {
-                    float br = (.15 + 5. * pow(hash(cid + 7.7), 24.)) * exp(-.01 * sv.z);
-                    col += T * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
+                    float br = (.22 + 5. * pow(hash(cid + 7.7), 24.)) * exp(-.01 * sv.z);
+                    vec3 sc = T * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
+                    col += sc;
+                    float sw = dot(sc, vec3(.3, .5, .2)) * 4.;
+                    dw += sw * sv.z; dsum += sw;
                 }
             }
         }
@@ -301,6 +359,15 @@ async function neb2Init(N) {
     };
     tex(0, gl.TEXTURE_3D, false, gl.REPEAT); // the noise volume tiles, so the nebula never ends
     gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 96, 96, 96, 0, gl.RGBA, gl.UNSIGNED_BYTE, cells);
+    // The nebula volume around the flight path, baked a few slices at a time ahead of the camera (see NEB2_VOL). Its slices
+    // are reused in a ring, so it wraps along z.
+    const V = NEB2_VOL;
+    N.vol = tex(2, gl.TEXTURE_3D, false, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
+    gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, V.nx, V.ny, V.nz);
+    N.bakeFb = gl.createFramebuffer();
+    N.bake = neb2Program(gl, NEB2_BAKE);
+    N.baked = null; // the next slice to bake, in slices along z from the origin
     N.targets = [0, 1].map(() => {
         const fb = gl.createFramebuffer(), t = tex(1, gl.TEXTURE_2D, true, gl.CLAMP_TO_EDGE);
         gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
@@ -364,11 +431,38 @@ function neb2Scale(N, dt) {
     return N.auto;
 }
 
+// Bakes the volume up to the slices the camera will need, at most `max` slices this frame. Returns false while the
+// volume ahead of the camera is still filling.
+function neb2Bake(N, eyeZ, max) {
+    const gl = N.gl, V = NEB2_VOL;
+    const target = Math.floor((eyeZ + V.nz * V.vox - V.behind) / V.vox / 4) * 4;
+    if (N.baked === null || target - N.baked > V.nz || target < N.baked - V.nz) N.baked = target - V.nz; // a jump: start over
+    if (N.baked >= target) return true;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, N.bakeFb);
+    gl.viewport(0, 0, V.nx, V.ny);
+    gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1, gl.COLOR_ATTACHMENT2, gl.COLOR_ATTACHMENT3]);
+    for (let n = 0; n < max && N.baked < target; n += 4, N.baked += 4) { // four slices per draw, one per attachment
+        for (let a = 0; a < 4; a++) {
+            const layer = (((N.baked + a) % V.nz) + V.nz) % V.nz;
+            gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0 + a, N.vol, 0, layer);
+        }
+        N.bake({ cells: 0, boxMin: [V.x0, V.y0], dims: [V.nx, V.ny], iz0: N.baked, vox: V.vox });
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    return N.baked >= target;
+}
+
 function drawNebula2(color) {
     const N = nebula2;
     N.load ??= neb2Init(N).then(() => { N.ready = true; }, err => { console.error(err); N.error = err.message; });
     if (!N.ready) return cloudMessage(N.error ?? 'Lighting the nebula…');
     const gl = N.gl, dt = frameDt(N);
+    // The first fill of the volume takes a moment: bake it in pieces, with the time stopped, behind the message
+    if (!N.filled) {
+        N.filled = neb2Bake(N, neb2Camera(N.t).eye[2], 32);
+        if (!N.filled) return cloudMessage('Lighting the nebula…');
+    }
     N.t += dt * num('nebula2Speed');
 
     const now = performance.now(), scale = neb2Scale(N, (now - (N.wall ?? now)) / 1000);
@@ -391,6 +485,8 @@ function drawNebula2(color) {
         P = { ha: b, o3: b.map(v => 0.4 + 0.6 * v), s2: b.map(v => 0.6 * v), ref: b.map(v => 0.2 + 0.6 * v) };
     }
     const view = neb2Camera(N.t), tanF = Math.tan(0.5 * 60 * Math.PI / 180);
+    neb2Bake(N, view.eye[2], 8);
+    const V = NEB2_VOL;
     const prev = N.seq > 0 && N.prev ? N.prev : { ...view, tanF };
     const write = N.targets[N.seq % 2], read = N.targets[1 - (N.seq % 2)];
     gl.bindFramebuffer(gl.FRAMEBUFFER, write.fb);
@@ -398,7 +494,9 @@ function drawNebula2(color) {
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, read.t);
     N.trace({
-        cells: 0, history: 1, res: [w, h],
+        cells: 0, history: 1, vol: 2, res: [w, h],
+        boxMin: [V.x0, V.y0], boxSize: [V.nx * V.vox, V.ny * V.vox], zWrap: V.nz * V.vox,
+        zLo: (N.baked - V.nz + 1) * V.vox, zHi: (N.baked - 1) * V.vox, // the slices baked so far
         subpixel: [((N.seq * 0.754877666) % 1) - 0.5, ((N.seq * 0.56984029) % 1) - 0.5], jitterSeq: (N.seq * 0.61803398875) % 1,
         eye: view.eye, cam: view.cam, tanF, prevEye: prev.eye, prevCam: prev.cam, prevTanF: prev.tanF,
         blend: N.seq > 0 ? 0.85 : 0, cHa: P.ha, cO3: P.o3, cS2: P.s2, cRef: P.ref,
