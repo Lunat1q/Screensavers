@@ -7,6 +7,9 @@
 // (ionization fronts), and between the bubbles lie dust lanes and faint threads of gas. The flight path runs through
 // every bubble off-center, so the camera never leaves the nebula. Noise comes from Cloud Lab's tileable volume
 // (vendor/cloud-lab, MIT). Frames accumulate with reprojection, then bloom; bright stars get diffraction spikes.
+// Speed: each ray only shades a bubble along the stretch where it can see its shell, takes longer steps where nothing
+// fine can be missed, and picks the few cluster stars that show at its pixel before marching. Auto resolution lowers the
+// render size while frames run slow.
 const NEB2_PALETTES = { // emission colors of hydrogen-alpha, oxygen III and sulphur II, and dust-scattered starlight
     natural: { ha: [1.0, 0.1, 0.16], o3: [0.05, 0.75, 0.9], s2: [0.75, 0.05, 0.05], ref: [0.3, 0.45, 1.0] },
     hubble: { ha: [0.95, 0.72, 0.25], o3: [0.1, 0.5, 1.0], s2: [1.0, 0.32, 0.08], ref: [0.45, 0.6, 1.0] },
@@ -23,29 +26,19 @@ uniform vec3 eye, prevEye, cHa, cO3, cS2, cRef;
 uniform mat3 cam, prevCam;
 uniform float tanF, prevTanF, jitterSeq, blend, spikes, exposure;
 out vec4 frag;
-const float GAP = 52.; // flight distance between bubbles
-const int NB = 5;      // bubbles considered: one behind, the one we are in, three ahead
+const float GAP = 52.;  // flight distance between bubbles
+const int NB = 5;       // bubbles considered: one behind, the one we are in, three ahead
+const float FAR = 170.; // how far a ray marches
 
 vec4 noise3(vec3 p) { return textureLod(cells, p, 0.); }
 float sat(float x) { return clamp(x, 0., 1.); }
+float ridge(float n, float k) { return sat(1. - abs(n - .5) * k); }
 float hash(vec3 p) { p = fract(p * .3183099 + .1); p *= 17.; return fract(p.x * p.y * p.z * (p.x + p.y + p.z)); }
 vec3 pathAt(float z) { return vec3(14. * sin(z * .011) + 6. * sin(z * .027 + 1.3), 8. * sin(z * .008 + 1.) + 3. * sin(z * .031), z); }
 // Bubble number k: center beside the path (so the path crosses it off-center) and radius in w
 vec4 bubbleAt(float k) {
     float a = hash(vec3(k, 1., 7.)) * 6.2832, R = 20. + 12. * hash(vec3(k, 2., 3.)), o = R * (.3 + .25 * hash(vec3(k, 4., 9.)));
     return vec4(pathAt(k * GAP + (hash(vec3(k, 6., 2.)) - .5) * 12.) + vec3(cos(a) * o, sin(a) * o * .8, 0.), R);
-}
-
-// Between the bubbles: dust lanes along creases of their own noise, in some regions only
-float dustAt(vec3 p) {
-    vec4 m = noise3(p * .008 + .37), a = noise3(p * .04 + .12 * (m.gba - .5) + .21);
-    float lane = sat(1. - abs(a.r - .5) * 7.);
-    return lane * lane * smoothstep(.45, .7, m.g);
-}
-// ... and faint threads of hydrogen
-float threadsAt(vec3 p) {
-    vec4 a = noise3(p * .012 + .71), b = noise3(p * .035 + .8 * (a.rgb - .5) + .29);
-    return sat(1. - abs(b.r - .5) * 9.) * smoothstep(.4, .65, a.g);
 }
 
 // A star's image at screen offset dl (screen units; px is one pixel): core, halo, and diffraction spikes for bright ones
@@ -79,74 +72,133 @@ void main() {
     vec3 rd = normalize(cam * vec3(uv * tanF, 1.));
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) + jitterSeq);
 
-    // The bubbles near us, and the stars of their clusters: four each, where the ray passes them
+    // The bubbles near us, and the stretch of this ray that passes close enough to each to see its shell
     vec4 B[NB];
     vec3 seed[NB];
     float lum[NB];
-    vec4 hs[NB * 4];
-    float tcs[NB * 4];
+    vec2 span[NB];
+    // The cluster stars that show at this pixel (at most four, the brightest), with the depth where the ray passes them
+    vec4 starT = vec4(1e9);
+    vec3 starC[4];
+    starC[0] = starC[1] = starC[2] = starC[3] = vec3(0.);
     float k0 = floor(eye.z / GAP) - 1.;
     for (int b = 0; b < NB; b++) {
         float k = k0 + float(b);
-        B[b] = bubbleAt(k);
+        vec4 bb = bubbleAt(k);
+        B[b] = bb;
         seed[b] = vec3(hash(vec3(k, 8., 1.)), hash(vec3(k, 9., 5.)), hash(vec3(k, 3., 8.))) * 7.;
         lum[b] = .8 + .6 * hash(vec3(k, 5., 5.));
+        float Rm = 1.4 * bb.w + 4. * (.6 + .05 * bb.w); // the shell reaches no further out than this, halo included
+        vec3 oc = eye - bb.xyz;
+        float tb = dot(oc, rd), disc = tb * tb - dot(oc, oc) + Rm * Rm;
+        span[b] = disc > 0. ? vec2(-tb - sqrt(disc), -tb + sqrt(disc)) : vec2(1e9, -1e9);
         for (int s = 0; s < 4; s++) {
             vec3 hp = vec3(hash(vec3(k, float(s), 11.)), hash(vec3(k, float(s), 13.)), hash(vec3(k, float(s), 17.))) - .5;
-            vec4 st = vec4(B[b].xyz + (s == 0 ? vec3(0.) : hp * 6.), s == 0 ? 3.5 * lum[b] : .5 + 1.5 * fract(hp.x * 9.1));
-            hs[b * 4 + s] = st;
-            tcs[b * 4 + s] = dot(st.xyz - eye, rd);
+            vec3 sp = bb.xyz + (s == 0 ? vec3(0.) : hp * 6.), sv = (sp - eye) * cam;
+            if (sv.z < .1) continue;
+            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * lum[b] : .5 + 1.5 * fract(hp.x * 9.1), vec3(.8, .9, 1.));
+            float m = max(c.r, max(c.g, c.b)), tc = dot(sp - eye, rd);
+            if (m < 2e-3) continue;
+            // keep the four brightest: replace the faintest slot when this one is brighter
+            int lo = 0;
+            float lm = 1e9;
+            for (int j = 0; j < 4; j++) {
+                float mj = starT[j] > 1e8 ? -1. : max(starC[j].r, max(starC[j].g, starC[j].b));
+                if (mj < lm) { lm = mj; lo = j; }
+            }
+            if (m > lm) { starT[lo] = tc; starC[lo] = c; }
         }
     }
 
     vec3 col = vec3(0.);
     float T = 1., dw = 0., dsum = 0., t = .2;
     vec3 lastCell = vec3(1e9);
-    for (int i = 0; i < 240; i++) {
-        if (t > 170. || T < .01) break;
-        float ds = .15 + .012 * t;
+    bool deep = false;
+    for (int i = 0; i < 200; i++) {
+        if (t > FAR || T < .01) break;
+        float ds = .17 + .014 * t;
+        bool inSpan = false;
+        float nextIn = 1e9;
+        for (int b = 0; b < NB; b++) {
+            inSpan = inSpan || (t >= span[b].x && t <= span[b].y);
+            if (span[b].x > t) nextIn = min(nextIn, span[b].x);
+        }
+        // Longer steps where nothing fine can be missed: between the bubbles, where only lanes and threads lie (but never
+        // past the next shell), and deep inside a bubble, where only its soft inner glow is
+        if (!inSpan) ds = min(ds * 1.8, max(ds, nextIn - t));
+        else if (deep) ds *= 1.6;
+        deep = inSpan;
         vec3 p = eye + rd * (t + jitter * ds);
         vec3 e = vec3(0.);
         float dust = 0., outside = 1.;
         for (int b = 0; b < NB; b++) {
+            if (t < span[b].x || t > span[b].y) continue;
             vec3 v = p - B[b].xyz;
             float R = B[b].w, r2 = dot(v, v), L = lum[b];
-            e += L * .06 / (r2 + 2.) * vec3(.75, .85, 1.); // starlight scattered by fine dust near the cluster
-            if (r2 > R * R * 2.6) continue;
+            e += L * .06 / (r2 + 2.) * cRef; // starlight scattered by fine dust near the cluster
             float r = sqrt(r2);
             vec3 dir = v / r, sd = seed[b], q = v / R;
-            // The shell: a sphere crumpled by two octaves of noise, about two units thick
-            float rs = R * (.95 + .55 * (noise3(q * .45 + sd).r - .5) + .25 * (noise3(q * 1.3 + sd.yzx).r - .5));
+            // The shell: a sphere crumpled by two octaves of noise, about two units thick, brighter on some sides.
+            // The second octave and the filaments share one lookup.
+            vec4 n1 = noise3(q * .45 + sd), tn = noise3(p * .07 + sd.zxy);
+            float rs = R * (.95 + .55 * (n1.r - .5) + .25 * (tn.b - .5));
             float W = .6 + .05 * R, x = (r - rs) / W;
             outside *= smoothstep(1., 4., x);
-            vec4 tn = noise3(p * .07 + sd.zxy);
-            float fil = sat(1. - abs(tn.r - .5) * 5.);
-            float sh = exp(-x * x) * (.3 + 1.4 * fil * fil);
+            if (x > -6.) deep = false;
+            if (x > 4.) continue; // beyond the halo: nothing more to see of this shell
+            float fil = ridge(tn.r, 5.);
+            if (x > -3.) { // on the shell: crumple the filaments further with a finer octave, so the folds come out sharp
+                vec4 tf = noise3(p * .23 + sd.xzy);
+                float f2 = ridge(tn.r + .22 * (tf.r - .5), 6.);
+                fil = max(f2, fil * .7);
+            }
+            float bright = .55 + n1.g;
+            float sh = exp(-x * x) * (.25 + 1.6 * fil * fil) * bright;
             // Layered like a real shell: teal inside, red in the middle, sulphur at the outer edge
             vec3 sc = mix(cO3 * 1.1 + .08, cHa, smoothstep(-.7, .5, x));
             sc = mix(sc, cS2, smoothstep(.6, 2.2, x));
             float inner = smoothstep(-1., -8., x) * (.004 + .06 / (r2 * .04 + 1.)), halo = x > 0. ? exp(-x * .6) * .012 : 0.;
-            e += L * (sh * .035 * sc + inner * (.3 + 1.4 * fil) * cO3 + halo * cHa * (.5 + fil));
-            // Dust pillars: columns rooted in the shell, pointing at the stars and narrowing to a tip
-            float pil = noise3(dir * 1.1 + sd.yxz).g + .14 * (tn.g - .5);
-            if (pil > .76) pil += .05 * (noise3(p * .3 + sd).r - .5); // ragged edges
-            float depth = (rs - r) / (.45 * R), d2 = depth + .8 / (.45 * R);
-            float root = smoothstep(-.5, -.15, depth);
-            float dp = sat((pil - .84 - .12 * max(depth, 0.)) * 18.) * root * step(depth, 1.);
-            float dn = sat((pil - .84 - .12 * max(d2, 0.)) * 18.) * step(d2, 1.); // a step closer to the stars
-            float rim = sat(dp - dn) * 2. + dp * (1. - dp) * .5; // the lit tip, and the ionized skin all around
-            e += L * rim * (cHa * .9 + cS2 * .5 + .15) * .15;
-            dust += dp * 2.2;
+            e += L * (sh * .035 * sc + inner * (.3 + 1.4 * fil) * cO3 + halo * cHa * (.5 + fil) * bright);
+            // Dust pillars: columns rising from the inner wall toward the stars, wide at the root and tapering to a lit head.
+            // Their cross-section comes from noise over the direction, so each column points at the cluster.
+            float h = (rs - r) / (.45 * R); // 0 at the wall, 1 at .45 R inside it
+            if (h < 1.3) deep = false;
+            if (h > -.5 && h < 1.1) {
+                vec4 pa = noise3(dir * .6 + sd.yxz);
+                float reach = .5 + .5 * pa.b, hh = max(h, 0.) / reach; // each column has its own length
+                float g = pa.g * smoothstep(.3, .6, pa.a);              // columns gather in groups
+                if (g > .68 && hh < 1.05) {
+                    vec4 pr = noise3(p * .16 + sd.zyx); // lumpy, ragged edges
+                    g += .06 * (pr.r - .5) + .03 * (tn.g - .5);
+                    // nearly even width up the column, flaring at the root and closing in a rounded head
+                    float c1 = sat((hh - .62) / .38), c2 = sat((hh - .48) / .38);
+                    float thr = .795 + .09 * c1 * c1 - .05 * smoothstep(.35, 0., hh), thr2 = .795 + .09 * c2 * c2 - .05 * smoothstep(.49, .14, hh);
+                    float root = smoothstep(-.5, -.1, h);
+                    float dp = smoothstep(thr, thr + .035, g) * root;
+                    float dn = smoothstep(thr2, thr2 + .035, g); // a step closer to the stars
+                    float rim = sat(dp - dn) * 2. + dp * (1. - dp) * 1.5; // the lit head, and the ionized skin along the sides
+                    e += L * rim * (cHa * .9 + cO3 * .2 + .1) * .3 + L * dp * (cHa + .3 * cS2) * .006; // dust glows faintly red too
+                    dust += dp * 1.3 * smoothstep(2., 12., t); // thin out those right in front of us, so we never fly into a black wall
+                }
+            }
         }
-        if (outside > .02) { // between the bubbles
-            dust += dustAt(p) * outside * 1.2;
-            e += threadsAt(p) * outside * cHa * .02;
+        if (outside > .02) { // between the bubbles: dust lanes along creases of their own noise, and faint threads of hydrogen
+            vec4 m = noise3(p * .008 + .37);
+            vec4 a = noise3(p * .04 + .12 * (m.gba - .5) + .21), c = noise3(p * .035 + .8 * (m.rgb - .5) + .29);
+            float lane = ridge(a.r, 7.);
+            dust += lane * lane * smoothstep(.45, .7, m.g) * outside * 1.2;
+            e += ridge(c.r, 9.) * smoothstep(.4, .65, m.a) * outside * cHa * .02;
         }
         vec3 add = T * e * ds * exp(-.008 * t) * smoothstep(.2, 2., t);
         col += add;
         float w = dot(add, vec3(.3, .5, .2));
         dw += w * t; dsum += w;
         T *= exp(-dust * ds);
+        // cluster stars, dimmed by the dust in front of them
+        if (any(lessThan(starT, vec4(t + ds)))) for (int s = 0; s < 4; s++) if (starT[s] < t + ds) {
+            col += T * starC[s];
+            starT[s] = 1e9;
+        }
 
         // Field stars: about one in ten cells of a 3-unit grid, drawn once as the ray enters the cell
         vec3 cid = floor(p / 3.);
@@ -159,10 +211,6 @@ void main() {
                     col += T * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
                 }
             }
-        }
-        for (int s = 0; s < NB * 4; s++) if (tcs[s] >= t && tcs[s] < t + ds) { // cluster stars, dimmed by the dust in front
-            vec3 sv = (hs[s].xyz - eye) * cam;
-            if (sv.z > .1) col += T * psf(sv.xy / (sv.z * tanF) - uv, px, hs[s].w, vec3(.8, .9, 1.));
         }
         t += ds;
     }
@@ -195,6 +243,9 @@ void main() {
     vec3 c = textureLod(img, uv, 0.).rgb;
     vec3 bloom = textureLod(img, uv, 2.).rgb * .45 + textureLod(img, uv, 4.).rgb * .35 + textureLod(img, uv, 6.).rgb * .2;
     c += max(bloom - .3, 0.) * .6 * (1. - c);
+    c = mix(c, c * c * (3. - 2. * c), .3); // a touch more contrast: deeper space between the clouds
+    vec2 d = uv - .5;
+    c *= 1. - .4 * dot(d, d);              // and a soft vignette
     float grain = fract(52.982 * fract(dot(gl_FragCoord.yx, vec2(.06711056, .00583715)))) - .5;
     frag = vec4(c + grain * .008, 1.);
 }`;
@@ -233,7 +284,8 @@ function neb2Program(gl, frag) {
 }
 
 async function neb2Init(N) {
-    const gl = N.cv.getContext('webgl2', { alpha: false, depth: false, antialias: false, preserveDrawingBuffer: true });
+    // The frame is copied to the page canvas right after it is drawn, so the drawing buffer need not be kept
+    const gl = N.cv.getContext('webgl2', { alpha: false, depth: false, antialias: false, powerPreference: 'high-performance' });
     if (!gl) throw Error('Nebula II needs WebGL 2, which this browser has turned off.');
     const res = await fetch(new URL('vendor/cloud-lab/engine/cells.dat', document.baseURI));
     if (!res.ok) throw Error('Nebula II could not load its noise volume.');
@@ -257,6 +309,8 @@ async function neb2Init(N) {
     });
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.disable(gl.DITHER);
+    // Half floats keep faint gas from banding as frames accumulate, and keep the depth in alpha precise; 8 bits otherwise
+    N.half = !!gl.getExtension('EXT_color_buffer_float');
     N.gl = gl;
     N.trace = neb2Program(gl, NEB2_TRACE);
     N.finish = neb2Program(gl, NEB2_FINISH);
@@ -280,21 +334,53 @@ function neb2Camera(t) {
     return { eye, cam: [...r, ...up, ...f] }; // columns: right, up, forward
 }
 
+// Auto resolution: when frames come slower than about 45 a second, render fewer pixels; step back up while they come fast,
+// but not to the scale that was last too slow until a good while has passed. Scales move in steps of 5%, so small
+// changes don't restart the accumulation every time.
+function neb2Scale(N, dt) {
+    const q = v => Math.round(v * 20) / 20, max = q(num('nebula2Detail') / 100);
+    if (!document.getElementById('nebula2Auto').checked) return max;
+    if (!N.auto || dt > 0.25) { // first frame, or back from a pause: start over from the last scale
+        N.auto = Math.min(N.auto ?? max, max);
+        N.ft = 1 / 60;
+        N.wait = 0.5;
+        return N.auto;
+    }
+    N.ft += (dt - N.ft) * 0.1;
+    N.wait -= dt;
+    N.ceil = Math.min(max, (N.ceil ?? max) + dt * 0.001);
+    N.auto = Math.min(N.auto, max);
+    if (N.wait > 0) return N.auto;
+    const slow = 1 / 45, fast = 1 / 57; // a 50 Hz display sits between the two and is left alone
+    if (N.ft > slow && N.auto > 0.3) {
+        N.ceil = N.auto - 0.05;
+        const cut = Math.min(0.95, Math.max(0.7, Math.sqrt(slow * 0.9 / N.ft))); // the cost goes with the pixel count
+        N.auto = Math.max(0.3, Math.min(N.auto - 0.05, q(N.auto * cut)));
+        N.wait = 1;
+    } else if (N.ft < fast && N.auto + 0.05 <= Math.min(max, N.ceil) + 1e-6) {
+        N.auto = q(N.auto + 0.05);
+        N.wait = 2;
+    }
+    return N.auto;
+}
+
 function drawNebula2(color) {
     const N = nebula2;
     N.load ??= neb2Init(N).then(() => { N.ready = true; }, err => { console.error(err); N.error = err.message; });
     if (!N.ready) return cloudMessage(N.error ?? 'Lighting the nebula…');
-    const gl = N.gl;
-    N.t += frameDt(N) * num('nebula2Speed');
+    const gl = N.gl, dt = frameDt(N);
+    N.t += dt * num('nebula2Speed');
 
-    const scale = num('nebula2Detail') / 100;
+    const now = performance.now(), scale = neb2Scale(N, (now - (N.wall ?? now)) / 1000);
+    N.wall = now;
     const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
     if (N.cv.width !== w || N.cv.height !== h) { N.cv.width = w; N.cv.height = h; }
     if (N.size !== w + 'x' + h) {
         gl.activeTexture(gl.TEXTURE1);
         for (const { t } of N.targets) {
             gl.bindTexture(gl.TEXTURE_2D, t);
-            gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+            if (N.half) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
+            else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
         }
         N.size = w + 'x' + h;
         N.seq = 0;
