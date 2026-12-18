@@ -3,9 +3,10 @@
 // light and wind have cleared a cave in the gas; its walls are billowing clouds of gas and dust, with pillars reaching
 // in toward the stars. Built the way Cloud Lab builds its clouds: the gas is baked into a 3D texture ahead of the
 // camera, together with how much starlight reaches each point through the gas in between, so the camera pass only
-// reads that texture and adds fine erosion where a cloud's edge is near. The light makes the forms: cloud faces turned
-// to the stars glow (hydrogen red, sulphur at the outer layers, oxygen teal in the hot gas near the stars), the far
-// sides fall into shadow, and the pillars come out lit at their heads with dark bodies behind. A tunnel along the flight
+// reads that texture and adds fine erosion where a cloud's edge is near. The light makes the forms: the gas glows where
+// the stars' light falls on it (oxygen teal and hydrogen red, mixed by a slow drift of composition, sulphur in the
+// outer layers), thin enough to see stars inside it, while cold dust outside the cavities stays dark, and the pillars
+// come out lit at their heads with dark bodies behind. A tunnel along the flight
 // path keeps the camera from flying into a wall. Noise comes from Cloud Lab's tileable volume (vendor/cloud-lab, MIT).
 // Frames accumulate with reprojection, then bloom; bright stars get diffraction spikes. Auto resolution lowers the
 // render size while frames run slow.
@@ -39,8 +40,8 @@ float lumOf(float k) { return .8 + .6 * hash(vec3(k, 5., 5.)); }
 `;
 
 // Bakes four slices of the volume per draw: r = the gas (signed, positive inside a cloud, before fine erosion),
-// g = starlight reaching this point through the gas, b = distance from the cluster over the cavity radius, a = the
-// thin glowing gas that fills the cavity
+// g = starlight reaching this point through the gas, b = which gas glows there (0 oxygen, 1 hydrogen), a = the thin
+// glowing gas that fills the cavity (below .5) or the cold dust outside it (above .5)
 const NEB2_BAKE = `#version 300 es
 ${NEB2_COMMON}
 uniform vec2 boxMin, dims;
@@ -121,7 +122,12 @@ vec4 voxel(vec2 ij, float iz) {
     f = mix(f, -1., edge);
     // The thin gas is lit softly: ionizing light also arrives scattered, so the clouds' shadows in it are faint
     haze *= min(1., (.35 + .65 * exp(-.5 * tau)) * 1.5 / (1. + q * q) * lumOf(kb) * .8);
-    return vec4(clamp(f * .5 + .5, 0., 1.), light, min(1., r / R * .5), haze * (1. - edge));
+    // Which gas glows where: oxygen (0) toward the stars, hydrogen (1) further out, with slow, smooth changes in
+    // composition. The trace adds how strongly the light falls.
+    float hue = sat(.12 + .35 * smoothstep(.6, 1.1, r / R) + 1.7 * (noise3(p * .013 + .31).r - .46));
+    // Haze lives inside the cavities and cold dust outside them, never in one place, so they share a channel
+    float dust = smoothstep(1., 1.3, r / R);
+    return vec4(clamp(f * .5 + .5, 0., 1.), light, hue, sat(.5 + .5 * dust - .5 * haze * (1. - edge)));
 }
 
 void main() {
@@ -185,11 +191,11 @@ void main() {
         float k = k0 + float(b);
         vec4 bb = bubbleAt(k);
         float L = lumOf(k);
-        for (int s = 0; s < 4; s++) {
+        for (int s = 0; s < 8; s++) {
             vec3 hp = vec3(hash(vec3(k, float(s), 11.)), hash(vec3(k, float(s), 13.)), hash(vec3(k, float(s), 17.))) - .5;
-            vec3 sp = bb.xyz + (s == 0 ? vec3(0.) : hp * 6.), sv = (sp - eye) * cam;
+            vec3 sp = bb.xyz + (s == 0 ? vec3(0.) : hp * (s < 4 ? 6. : bb.w * 1.5)), sv = (sp - eye) * cam;
             if (sv.z < .1) continue;
-            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * L : .5 + 1.5 * fract(hp.x * 9.1), vec3(.8, .9, 1.));
+            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * L : s < 4 ? .5 + 1.5 * fract(hp.x * 9.1) : .3 + 2.2 * pow(fract(hp.y * 7.3), 3.), vec3(.8, .9, 1.));
             float m = max(c.r, max(c.g, c.b)), tc = dot(sp - eye, rd);
             if (m < 2e-3) continue;
             int lo = 0; // keep the four brightest: replace the faintest slot when this one is brighter
@@ -203,54 +209,66 @@ void main() {
     }
 
     // March only through the slices that are baked
-    float tEnd = 170.;
+    float tEnd = 150.;
     if (rd.z > 1e-4) tEnd = min(tEnd, (zHi - eye.z) / rd.z);
     else if (rd.z < -1e-4) tEnd = min(tEnd, (zLo - eye.z) / rd.z);
     vec3 col = vec3(0.);
     float T = 1., dw = 0., dsum = 0., t = .2;
     vec3 lastCell = vec3(1e9);
+    // Stars sit inside the gas, not only in front of it: they are dimmed by the clouds less than the gas behind is,
+    // so they show through the glow and the thinner dust, as they do in a real nebula
     for (int i = 0; i < 220; i++) {
-        if (t > tEnd || T < .01) break;
-        float ds = .4 + .02 * t;
+        if (t > tEnd || T < .025) break;
+        float ds = .4 + .028 * t;
         vec3 p = eye + rd * (t + jitter * ds);
         vec4 s = textureLod(vol, coordOf(p), 0.);
-        float f = s.r * 2. - 1.;
+        float f = s.r * 2. - 1., hz = sat(1. - 2. * s.a);
         // Far from any cloud nothing fine can be missed: step further, and further still outside the cavities
-        if (f < -.34) ds *= s.a < .01 ? 2.5 : 1.6;
+        if (f < -.34) ds *= hz < .01 ? 2.5 : 1.6;
         float k = 0., kIn = 0.;
         // Far off, a step is longer than a cloud's glowing skin is thick: thicken the skin with the step (and dim it
         // to match) and leave out the finest octave, so distant clouds don't break up into dots
         float wide = max(1., ds / .55);
-        if (f > -.34) { // near a cloud: erode its edge at the fine scales the volume can't hold
-            vec4 n = noise3(p * .3);
-            f += .34 * cell(n) + .06 * (n.r - .5);
-            if (wide < 2.) {
-                vec4 n2 = noise3(p * .8 + .1 * (n.gba - .5));
-                f += .16 * cell(n2) * (2. - wide);
+        if (f > -.34) {
+            // Near a cloud's edge, erode it at the fine scales the volume can't hold. Deep inside the edge noise can't
+            // change anything, and far off it is finer than a pixel, so it fades out with distance and is left out there.
+            float er = 1. - smoothstep(40., 65., t);
+            if (f < .85 && er > 0.) {
+                vec4 n = noise3(p * .3);
+                float d = .34 * cell(n) + .06 * (n.r - .5);
+                if (wide < 2.) {
+                    vec4 n2 = noise3(p * .8 + .1 * (n.gba - .5));
+                    d += .16 * cell(n2) * (2. - wide);
+                }
+                f += d * er;
             }
             k = smoothstep(-.04, .22, f);
             kIn = smoothstep(.15 + .12 * (wide - 1.), .5 + .2 * (wide - 1.), f);
         }
-        if (k > 0. || s.a > .002) {
-            float G = s.g, rr = s.b * 2., near = smoothstep(.5, 5., t);
+        if (k > 0. || hz > .002) {
+            float G = s.g, dust = sat(2. * s.a - 1.), near = smoothstep(.5, 5., t);
             k *= near;
-            // Only the skin of a cloud glows, where the cluster's light ionizes it: oxygen in the hot gas near the stars,
-            // hydrogen at the walls, sulphur in the outer layers. Inside, the dust is dark, but for a little reflected
-            // starlight. The thin gas of the cavity glows softly behind it all.
+            // The cluster's light ionizes the gas: oxygen glows teal where the light is strong and near the stars,
+            // hydrogen red where it is weaker and further out, sulphur in the outermost layers; a slow drift of
+            // composition mixes the two. The lit skin glows brightest, and the gas behind it glows too, faintly enough
+            // to see into. Outside the cavities lies cold dust, which only hides what is behind it.
+            float hue = sat(s.b + .3 * (1. - G));
+            vec3 lit = mix(cO3 * .9 + .06, cHa, smoothstep(.2, .8, hue));
+            lit = mix(lit, cS2 * 1.2, smoothstep(.8, 1., hue) * .5);
+            vec3 hc = mix(cO3, cHa * .6, smoothstep(.3, .8, hue));
             float skin = max(k - kIn * .85, 0.);
-            vec3 lit = mix(cO3 * .8 + .1, cHa, smoothstep(.45, .75, rr));
-            lit = mix(lit, cS2 * 1.2, smoothstep(.95, 1.25, rr) * .6);
-            vec3 hz = mix(cO3, cHa * .6, smoothstep(.4, .9, rr));
-            vec3 e = G * (skin * lit * 1.2 / wide + k * cRef * .012) + k * (cHa * .003 + .001) + s.a * hz * .04;
+            vec3 e = G * lit * (skin * .9 / wide + k * (1. - dust) * .3) + G * k * cRef * .012 + k * lit * .002 + hz * hc * .05;
             vec3 add = T * e * ds * exp(-.006 * t);
             col += add;
             float w = dot(add, vec3(.3, .5, .2));
             dw += w * t; dsum += w;
-            T *= exp(-(kIn * 2.5 + k * .12) * near * ds); // the glowing skin is thin gas; the dust inside it is what hides things
+            // The glowing gas is thin and the cold dust is what hides things. Far off, where the gas behind would be too
+            // faint to see anyway, the gas hides more too, so rays end sooner.
+            T *= exp(-(kIn * mix(.7, 2.6, max(dust, smoothstep(25., 80., t))) + k * .05) * near * ds);
         }
         // cluster stars, dimmed by the clouds in front of them
         if (any(lessThan(starT, vec4(t + ds)))) for (int j = 0; j < 4; j++) if (starT[j] < t + ds) {
-            vec3 sc = T * starC[j];
+            vec3 sc = pow(T, .3) * starC[j];
             col += sc;
             float sw = dot(sc, vec3(.3, .5, .2)) * 4.; // stars count in the depth too, so they don't smear as the view moves
             dw += sw * starT[j]; dsum += sw;
@@ -264,7 +282,7 @@ void main() {
                 vec3 sp = (cid + .2 + .6 * vec3(hash(cid + 1.3), hash(cid + 2.7), hash(cid + 5.1))) * 3., sv = (sp - eye) * cam;
                 if (sv.z > .2) {
                     float br = (.22 + 5. * pow(hash(cid + 7.7), 24.)) * exp(-.01 * sv.z);
-                    vec3 sc = T * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
+                    vec3 sc = pow(T, .3) * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
                     col += sc;
                     float sw = dot(sc, vec3(.3, .5, .2)) * 4.;
                     dw += sw * sv.z; dsum += sw;
