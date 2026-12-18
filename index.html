@@ -388,7 +388,9 @@
             <option value="pipes">3D Pipes</option>
             <option value="blackhole">Black Hole</option>
             <option value="nebula">Nebula</option>
+            <option value="nebula2">Nebula II</option>
             <option value="ocean">Ocean</option>
+            <option value="clouds">Clouds</option>
             <option value="star">Star</option>
             <option value="mandelbulb">Mandelbulb</option>
             <option value="attractor">Strange Attractor</option>
@@ -429,7 +431,9 @@
             <div class="card" data-value="pipes"><span class="card-icon">🔧</span><span class="card-name">3D Pipes</span></div>
             <div class="card" data-value="blackhole"><span class="card-icon">🕳️</span><span class="card-name">Black Hole</span></div>
             <div class="card" data-value="nebula"><span class="card-icon">🌠</span><span class="card-name">Nebula</span></div>
+            <div class="card" data-value="nebula2"><span class="card-icon">💫</span><span class="card-name">Nebula II</span></div>
             <div class="card" data-value="ocean"><span class="card-icon">⛵</span><span class="card-name">Ocean</span></div>
+            <div class="card" data-value="clouds" title="Rendered by Cloud Lab (github.com/lovisdotio/cloud-lab) by Lovis Odin"><span class="card-icon">☁️</span><span class="card-name">Clouds</span></div>
             <div class="card" data-value="star"><span class="card-icon">☀️</span><span class="card-name">Star</span></div>
             <div class="card-category">Extras</div>
             <div class="card" data-value="win11" title="Fake Windows update screen"><span class="card-icon">💻</span><span class="card-name">Win Update</span></div>
@@ -939,6 +943,77 @@
         </div>
     </div>
 
+    <!-- Clouds -->
+    <div id="settings-clouds" class="setting-group">
+        <div class="setting-row">
+            <label for="cloudsType">Type</label>
+            <select id="cloudsType">
+                <option value="tour">Tour (all types)</option>
+                <option value="cumulus">Cumulus</option>
+                <option value="cumulonimbus">Cumulonimbus</option>
+                <option value="cirrus">Cirrus</option>
+                <option value="lenticular">Lenticular</option>
+                <option value="mammatus">Mammatus</option>
+                <option value="stratocumulus">Stratocumulus</option>
+                <option value="supercell">Supercell</option>
+                <option value="sea">Sea of Clouds</option>
+            </select>
+        </div>
+        <div class="setting-row">
+            <label for="cloudsLight">Light</label>
+            <select id="cloudsLight">
+                <option value="cycle">Cycle</option>
+                <option value="gold">Golden Hour</option>
+                <option value="silver">Silver Lining</option>
+                <option value="alpine">High Altitude</option>
+                <option value="dawn">Pastel Dawn</option>
+                <option value="ember">Afterglow</option>
+                <option value="storm">Storm Light</option>
+                <option value="moon">Moonlight</option>
+            </select>
+        </div>
+        <div class="setting-row">
+            <label>Speed</label>
+            <input type="range" id="cloudsSpeed" min="0" max="3" step="0.25" value="1">
+            <span class="val" data-for="cloudsSpeed"></span>
+        </div>
+        <div class="setting-row">
+            <label>Resolution %</label>
+            <input type="range" id="cloudsDetail" min="30" max="100" step="10" value="70">
+            <span class="val" data-for="cloudsDetail"></span>
+        </div>
+    </div>
+
+    <!-- Nebula II -->
+    <div id="settings-nebula2" class="setting-group">
+        <div class="setting-row">
+            <label>Speed</label>
+            <input type="range" id="nebula2Speed" min="0" max="3" step="0.25" value="1">
+            <span class="val" data-for="nebula2Speed"></span>
+        </div>
+        <div class="setting-row">
+            <label for="nebula2Colors">Colors</label>
+            <select id="nebula2Colors">
+                <option value="natural">Natural</option>
+                <option value="hubble">Hubble Palette</option>
+                <option value="base">Base Color</option>
+            </select>
+        </div>
+        <div class="setting-row">
+            <label for="nebula2Spikes">Star Spikes</label>
+            <select id="nebula2Spikes">
+                <option value="webb">Webb (6)</option>
+                <option value="hubble">Hubble (4)</option>
+                <option value="none">None</option>
+            </select>
+        </div>
+        <div class="setting-row">
+            <label>Resolution %</label>
+            <input type="range" id="nebula2Detail" min="30" max="100" step="10" value="70">
+            <span class="val" data-for="nebula2Detail"></span>
+        </div>
+    </div>
+
     <!-- Ocean -->
     <div id="settings-ocean" class="setting-group">
         <div class="setting-row">
@@ -1238,6 +1313,8 @@
 <script src="js/blackhole.js"></script>
 <script src="js/nebula.js"></script>
 <script src="js/ocean.js"></script>
+<script src="js/clouds.js"></script>
+<script src="js/nebula2.js"></script>
 <script src="js/mandelbulb.js"></script>
 <script src="js/star.js"></script>
 <script src="js/main.js"></script>

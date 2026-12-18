@@ -49,7 +49,9 @@ All settings are stored in the page URL, so you can bookmark a setup or send it 
 | | **3D Pipes** | Shiny pipes growing and turning through a 3D grid, like the old Windows screensaver. |
 | | **Black Hole** | A ray-traced black hole: gravity bends the accretion disk over the shadow and smears the stars behind it. |
 | | **Nebula** | A slow flight through an emission nebula: hot stars embedded in filamentary gas blow cavities and light the walls, oxygen blue near them and hydrogen red further out, with dark dust lanes between. |
+| | **Nebula II** | An endless flight through a chain of bubbles blown by hot star clusters. Thin, crumpled shells glow brightest where seen edge-on, layered teal, red and sulphur like a real emission nebula, with dark dust pillars pointing at the stars and lit at their tips. Natural or Hubble palette. |
 | | **Ocean** | Open sea at sunset or under a full moon: rolling swells that reflect the sky and carry a glitter path. |
+| | **Clouds** | Volumetric clouds rendered by [Cloud Lab](https://github.com/lovisdotio/cloud-lab): fly through cumulus, storm towers, cirrus, lenticular stacks, mammatus, stratocumulus, a supercell or a sea of clouds, under seven lights. Each pass grows a new formation; Tour and Cycle step through them all. |
 | | **Star** | A sun up close: boiling surface, drifting sunspots and a streaming corona. |
 | Fun | **Win Update** | A fake "Working on updates" screen (see below). |
 | Utility | **Burn-in Fix** | Pixel refresh patterns for image retention (see below). |
@@ -142,6 +144,8 @@ Clone the repo and open `index.html` in a browser. There's nothing to install or
 ## Credits
 
 The Mesh triangulation uses [Delaunator](https://github.com/mapbox/delaunator) by Mapbox (`delaunator.js`).
+
+Clouds is rendered by [Cloud Lab](https://github.com/lovisdotio/cloud-lab) by Lovis Odin, MIT licensed. Its engine and flight routes are copied into `vendor/cloud-lab/` (with its license) from commit `ca81df1`, with two changes: the `.mjs` modules are renamed to `.js` so any static server sends them as JavaScript, and `index.js` and `trace.glsl` gain reprojected temporal accumulation for a moving camera (marked `Screensavers:`). Nebula II reuses Cloud Lab's noise volume (`cells.dat`). Clouds and Nebula II need WebGL 2 and the page served over HTTP.
 
 ## License
 
