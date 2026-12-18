@@ -115,16 +115,17 @@ vec4 voxel(vec2 ij, float iz) {
     float q = r / (.55 * R);
     float light = min(1., exp(-1.4 * tau) * 1.5 / (1. + q * q) * lumOf(kb) * .8);
     // The thin gas in the cavity glows, brightest toward the stars
-    float haze = (1. - smoothstep(rs - 3., rs + 1., r)) * (.2 + .8 * smoothstep(rs - 2., rs - .55 * R, r)) * sat(.55 + 2. * cell(noise3(p * .06 + sd.xzy)));
+    float haze = (1. - smoothstep(rs - 3., rs + 1., r)) * (.2 + .8 * smoothstep(rs - 2., rs - .55 * R, r)) * sat(.65 + 1.1 * cell(noise3(p * .06 + sd.xzy)));
     // Fade out at the sides of the box, where the volume ends
     vec2 e = abs(ij / dims * 2. - 1.);
     float edge = smoothstep(.86, .98, max(e.x, e.y));
     f = mix(f, -1., edge);
     // The thin gas is lit softly: ionizing light also arrives scattered, so the clouds' shadows in it are faint
     haze *= min(1., (.35 + .65 * exp(-.5 * tau)) * 1.5 / (1. + q * q) * lumOf(kb) * .8);
-    // Which gas glows where: oxygen (0) toward the stars, hydrogen (1) further out, with slow, smooth changes in
-    // composition. The trace adds how strongly the light falls.
-    float hue = sat(.12 + .35 * smoothstep(.6, 1.1, r / R) + 1.7 * (noise3(p * .013 + .31).r - .46));
+    // Which gas glows where: oxygen (0) toward the stars, hydrogen (1) further out, in shells around each cluster as
+    // in a real HII region. The mix drifts only over several cavities, so some lean teal and some red, without
+    // marbling the colors inside one. The trace adds how strongly the light falls.
+    float hue = sat(.02 + .85 * smoothstep(.55, 1.15, r / R) + .9 * (noise3(p * .005 + .31).r - .48) + .25 * (noise3(p * .03 + .7).r - .48));
     // Haze lives inside the cavities and cold dust outside them, never in one place, so they share a channel
     float dust = smoothstep(1., 1.3, r / R);
     return vec4(clamp(f * .5 + .5, 0., 1.), light, hue, sat(.5 + .5 * dust - .5 * haze * (1. - edge)));
@@ -180,6 +181,10 @@ void main() {
     vec2 uv = (2. * (gl_FragCoord.xy + subpixel) - res) / res.y;
     float px = 2. / res.y;
     vec3 rd = normalize(cam * vec3(uv * tanF, 1.));
+    // Stars are drawn smooth at their true place, without the frame's sub-pixel offset: they are sharp and bright, so
+    // the history often can't hold them, and an offset there makes them jump about by a pixel as the view moves
+    vec2 uvS = (2. * gl_FragCoord.xy - res) / res.y;
+    vec3 rdS = normalize(cam * vec3(uvS * tanF, 1.));
     float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) + jitterSeq);
 
     // The cluster stars that show at this pixel (at most four, the brightest), with the depth where the ray passes them
@@ -195,7 +200,7 @@ void main() {
             vec3 hp = vec3(hash(vec3(k, float(s), 11.)), hash(vec3(k, float(s), 13.)), hash(vec3(k, float(s), 17.))) - .5;
             vec3 sp = bb.xyz + (s == 0 ? vec3(0.) : hp * (s < 4 ? 6. : bb.w * 1.5)), sv = (sp - eye) * cam;
             if (sv.z < .1) continue;
-            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * L : s < 4 ? .5 + 1.5 * fract(hp.x * 9.1) : .3 + 2.2 * pow(fract(hp.y * 7.3), 3.), vec3(.8, .9, 1.));
+            vec3 c = psf(sv.xy / (sv.z * tanF) - uvS, px, s == 0 ? 3.5 * L : s < 4 ? .5 + 1.5 * fract(hp.x * 9.1) : .3 + 2.2 * pow(fract(hp.y * 7.3), 3.), vec3(.8, .9, 1.));
             float m = max(c.r, max(c.g, c.b)), tc = dot(sp - eye, rd);
             if (m < 2e-3) continue;
             int lo = 0; // keep the four brightest: replace the faintest slot when this one is brighter
@@ -226,13 +231,13 @@ void main() {
         // Far from any cloud nothing fine can be missed: step further, and further still outside the cavities
         if (f < -.34) ds *= hz < .01 ? 2.5 : 1.6;
         float k = 0., kIn = 0.;
-        // Far off, a step is longer than a cloud's glowing skin is thick: thicken the skin with the step (and dim it
-        // to match) and leave out the finest octave, so distant clouds don't break up into dots
+        // Far off, a step is longer than the finest grain: leave that octave out, so distant clouds don't break up into
+        // dots. The skin itself keeps one thickness at every distance, so clouds don't change shape as you approach.
         float wide = max(1., ds / .55);
         if (f > -.34) {
             // Near a cloud's edge, erode it at the fine scales the volume can't hold. Deep inside the edge noise can't
             // change anything, and far off it is finer than a pixel, so it fades out with distance and is left out there.
-            float er = 1. - smoothstep(40., 65., t);
+            float er = 1. - smoothstep(70., 100., t);
             if (f < .85 && er > 0.) {
                 vec4 n = noise3(p * .3);
                 float d = .34 * cell(n) + .06 * (n.r - .5);
@@ -243,7 +248,7 @@ void main() {
                 f += d * er;
             }
             k = smoothstep(-.04, .22, f);
-            kIn = smoothstep(.15 + .12 * (wide - 1.), .5 + .2 * (wide - 1.), f);
+            kIn = smoothstep(.15, .5, f);
         }
         if (k > 0. || hz > .002) {
             float G = s.g, dust = sat(2. * s.a - 1.), near = smoothstep(.5, 5., t);
@@ -257,14 +262,14 @@ void main() {
             lit = mix(lit, cS2 * 1.2, smoothstep(.8, 1., hue) * .5);
             vec3 hc = mix(cO3, cHa * .6, smoothstep(.3, .8, hue));
             float skin = max(k - kIn * .85, 0.);
-            vec3 e = G * lit * (skin * .9 / wide + k * (1. - dust) * .3) + G * k * cRef * .012 + k * lit * .002 + hz * hc * .05;
+            vec3 e = G * lit * (skin * .55 + k * (1. - dust) * .4) + G * k * cRef * .012 + k * lit * .002 + hz * hc * .05;
             vec3 add = T * e * ds * exp(-.006 * t);
             col += add;
             float w = dot(add, vec3(.3, .5, .2));
             dw += w * t; dsum += w;
-            // The glowing gas is thin and the cold dust is what hides things. Far off, where the gas behind would be too
-            // faint to see anyway, the gas hides more too, so rays end sooner.
-            T *= exp(-(kIn * mix(.7, 2.6, max(dust, smoothstep(25., 80., t))) + k * .05) * near * ds);
+            // The glowing gas is thin and the cold dust is what hides things. Both hide the same at every distance, so
+            // nothing grows clearer or murkier as you fly toward it.
+            T *= exp(-(kIn * mix(.7, 2.6, dust) + k * .05) * near * ds);
         }
         // cluster stars, dimmed by the clouds in front of them
         if (any(lessThan(starT, vec4(t + ds)))) for (int j = 0; j < 4; j++) if (starT[j] < t + ds) {
@@ -282,7 +287,7 @@ void main() {
                 vec3 sp = (cid + .2 + .6 * vec3(hash(cid + 1.3), hash(cid + 2.7), hash(cid + 5.1))) * 3., sv = (sp - eye) * cam;
                 if (sv.z > .2) {
                     float br = (.22 + 5. * pow(hash(cid + 7.7), 24.)) * exp(-.01 * sv.z);
-                    vec3 sc = pow(T, .3) * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
+                    vec3 sc = pow(T, .3) * psf(sv.xy / (sv.z * tanF) - uvS, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
                     col += sc;
                     float sw = dot(sc, vec3(.3, .5, .2)) * 4.;
                     dw += sw * sv.z; dsum += sw;
@@ -291,7 +296,7 @@ void main() {
         }
         t += ds;
     }
-    col += T * (bgStars(rd, 90., 90. * px * .8) + .5 * bgStars(rd, 200., 200. * px * .8)) * .7;
+    col += T * (bgStars(rdS, 90., 90. * px * .8) + .5 * bgStars(rdS, 200., 200. * px * .8)) * .7;
     // Tone map on the brightest channel, so bright hydrogen stays red instead of clipping to pink; only the very brightest goes white
     float Lb = max(col.r, max(col.g, col.b)), Lm = 1. - exp(-Lb * exposure);
     col *= Lm / max(Lb, 1e-4);
@@ -303,10 +308,11 @@ void main() {
     vec2 huv = (v.xy / (max(v.z, 1e-4) * prevTanF) * res.y + res) / (2. * res);
     vec4 old = textureLod(history, huv, 0.);
     vec3 df = old.rgb - col;
-    // History alpha holds its depth (log-encoded); a different depth there means something new came into view
+    // History alpha holds its depth (log-encoded); a very different depth there means something new came into view.
+    // Seen through thin gas the mean depth wavers from frame to frame, so only a large change counts.
     float enc = log(1. + depth) / log(1e4 + 1.), ddepth = abs(old.a - enc) * log(1e4 + 1.);
     bool inside = v.z > 0. && all(greaterThan(huv, vec2(0.))) && all(lessThan(huv, vec2(1.)));
-    float w = inside ? blend * (1. - smoothstep(.15, .35, ddepth)) * exp(-dot(df, df) * 4.) : 0.;
+    float w = inside ? blend * (1. - smoothstep(.35, .8, ddepth)) * exp(-dot(df, df) * 4.) : 0.;
     frag = vec4(mix(col, old.rgb, w) + (jitter - .5) / 255., enc);
 }`;
 
@@ -525,7 +531,8 @@ function drawNebula2(color) {
         cells: 0, history: 1, vol: 2, res: [w, h],
         boxMin: [V.x0, V.y0], boxSize: [V.nx * V.vox, V.ny * V.vox], zWrap: V.nz * V.vox,
         zLo: (N.baked - V.nz + 1) * V.vox, zHi: (N.baked - 1) * V.vox, // the slices baked so far
-        subpixel: [((N.seq * 0.754877666) % 1) - 0.5, ((N.seq * 0.56984029) % 1) - 0.5], jitterSeq: (N.seq * 0.61803398875) % 1,
+        // a quarter pixel either way at most: enough to smooth the gas's edges, too little to show as a shake
+        subpixel: [(((N.seq * 0.754877666) % 1) - 0.5) * 0.5, (((N.seq * 0.56984029) % 1) - 0.5) * 0.5], jitterSeq: (N.seq * 0.61803398875) % 1,
         eye: view.eye, cam: view.cam, tanF, prevEye: prev.eye, prevCam: prev.cam, prevTanF: prev.tanF,
         blend: N.seq > 0 ? 0.85 : 0, cHa: P.ha, cO3: P.o3, cS2: P.s2, cRef: P.ref,
         spikes: { webb: 6, hubble: 4, none: 0 }[document.getElementById('nebula2Spikes').value], exposure: 1.2,
