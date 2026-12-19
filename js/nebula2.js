@@ -143,7 +143,7 @@ ${NEB2_COMMON}
 precision highp sampler2D;
 uniform sampler3D vol;
 uniform sampler2D history;
-uniform vec2 res, subpixel, boxMin, boxSize;
+uniform vec2 res, boxMin, boxSize;
 uniform vec3 eye, prevEye, cHa, cO3, cS2, cRef;
 uniform mat3 cam, prevCam;
 uniform float tanF, prevTanF, jitterSeq, blend, spikes, exposure, zLo, zHi, zWrap;
@@ -178,14 +178,15 @@ vec3 bgStars(vec3 d, float S, float rad) {
 }
 
 void main() {
-    vec2 uv = (2. * (gl_FragCoord.xy + subpixel) - res) / res.y;
+    // Stars, gas and the reprojected image all use the same pixel center.
+    vec2 uv = (2. * gl_FragCoord.xy - res) / res.y;
     float px = 2. / res.y;
     vec3 rd = normalize(cam * vec3(uv * tanF, 1.));
-    // Stars are drawn smooth at their true place, without the frame's sub-pixel offset: they are sharp and bright, so
-    // the history often can't hold them, and an offset there makes them jump about by a pixel as the view moves
-    vec2 uvS = (2. * gl_FragCoord.xy - res) / res.y;
-    vec3 rdS = normalize(cam * vec3(uvS * tanF, 1.));
-    float jitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(.06711056, .00583715))) + jitterSeq);
+    // PCG hash per pixel. A repeating screen pattern here shows up as ripples across thin clouds.
+    uvec2 pixel = uvec2(gl_FragCoord.xy);
+    uint h = (pixel.x + 65536u * pixel.y) * 747796405u + 2891336453u;
+    h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+    float jitter = fract(float((h >> 22u) ^ h) / 4294967296. + jitterSeq);
 
     // The cluster stars that show at this pixel (at most four, the brightest), with the depth where the ray passes them
     vec4 starT = vec4(1e9);
@@ -200,7 +201,7 @@ void main() {
             vec3 hp = vec3(hash(vec3(k, float(s), 11.)), hash(vec3(k, float(s), 13.)), hash(vec3(k, float(s), 17.))) - .5;
             vec3 sp = bb.xyz + (s == 0 ? vec3(0.) : hp * (s < 4 ? 6. : bb.w * 1.5)), sv = (sp - eye) * cam;
             if (sv.z < .1) continue;
-            vec3 c = psf(sv.xy / (sv.z * tanF) - uvS, px, s == 0 ? 3.5 * L : s < 4 ? .5 + 1.5 * fract(hp.x * 9.1) : .3 + 2.2 * pow(fract(hp.y * 7.3), 3.), vec3(.8, .9, 1.));
+            vec3 c = psf(sv.xy / (sv.z * tanF) - uv, px, s == 0 ? 3.5 * L : s < 4 ? .5 + 1.5 * fract(hp.x * 9.1) : .3 + 2.2 * pow(fract(hp.y * 7.3), 3.), vec3(.8, .9, 1.));
             float m = max(c.r, max(c.g, c.b)), tc = dot(sp - eye, rd);
             if (m < 2e-3) continue;
             int lo = 0; // keep the four brightest: replace the faintest slot when this one is brighter
@@ -224,16 +225,13 @@ void main() {
     // so they show through the glow and the thinner dust, as they do in a real nebula
     for (int i = 0; i < 220; i++) {
         if (t > tEnd || T < .025) break;
-        float ds = .4 + .028 * t;
+        // Keep samples within one voxel. Skipping ahead based on a jittered density
+        // test shifted every subsequent sample, sometimes skipping a whole wall.
+        float ds = min(.32 + .009 * t, 1.);
         vec3 p = eye + rd * (t + jitter * ds);
         vec4 s = textureLod(vol, coordOf(p), 0.);
         float f = s.r * 2. - 1., hz = sat(1. - 2. * s.a);
-        // Far from any cloud nothing fine can be missed: step further, and further still outside the cavities
-        if (f < -.34) ds *= hz < .01 ? 2.5 : 1.6;
         float k = 0., kIn = 0.;
-        // Far off, a step is longer than the finest grain: leave that octave out, so distant clouds don't break up into
-        // dots. The skin itself keeps one thickness at every distance, so clouds don't change shape as you approach.
-        float wide = max(1., ds / .55);
         if (f > -.34) {
             // Near a cloud's edge, erode it at the fine scales the volume can't hold. Deep inside the edge noise can't
             // change anything, and far off it is finer than a pixel, so it fades out with distance and is left out there.
@@ -241,9 +239,9 @@ void main() {
             if (f < .85 && er > 0.) {
                 vec4 n = noise3(p * .3);
                 float d = .34 * cell(n) + .06 * (n.r - .5);
-                if (wide < 2.) {
+                if (t < 25.) {
                     vec4 n2 = noise3(p * .8 + .1 * (n.gba - .5));
-                    d += .16 * cell(n2) * (2. - wide);
+                    d += .16 * cell(n2) * (1. - smoothstep(5., 25., t));
                 }
                 f += d * er;
             }
@@ -287,7 +285,7 @@ void main() {
                 vec3 sp = (cid + .2 + .6 * vec3(hash(cid + 1.3), hash(cid + 2.7), hash(cid + 5.1))) * 3., sv = (sp - eye) * cam;
                 if (sv.z > .2) {
                     float br = (.22 + 5. * pow(hash(cid + 7.7), 24.)) * exp(-.01 * sv.z);
-                    vec3 sc = pow(T, .3) * psf(sv.xy / (sv.z * tanF) - uvS, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
+                    vec3 sc = pow(T, .3) * psf(sv.xy / (sv.z * tanF) - uv, px, br, mix(vec3(1., .75, .5), vec3(.75, .87, 1.), hash(cid + 3.3))) * .5;
                     col += sc;
                     float sw = dot(sc, vec3(.3, .5, .2)) * 4.;
                     dw += sw * sv.z; dsum += sw;
@@ -296,7 +294,12 @@ void main() {
         }
         t += ds;
     }
-    col += T * (bgStars(rdS, 90., 90. * px * .8) + .5 * bgStars(rdS, 200., 200. * px * .8)) * .7;
+    vec3 sky = T * (bgStars(rd, 90., 90. * px * .8) + .5 * bgStars(rd, 200., 200. * px * .8)) * .7;
+    col += sky;
+    // A distant star moves with the sky even when a faint nearby cloud is in front.
+    float skyWeight = dot(sky, vec3(.3, .5, .2)) * 4.;
+    dw += skyWeight * 1e4;
+    dsum += skyWeight;
     // Tone map on the brightest channel, so bright hydrogen stays red instead of clipping to pink; only the very brightest goes white
     float Lb = max(col.r, max(col.g, col.b)), Lm = 1. - exp(-Lb * exposure);
     col *= Lm / max(Lb, 1e-4);
@@ -304,7 +307,7 @@ void main() {
 
     // Accumulate: find this pixel's mean glowing depth in the previous frame and blend where the two agree
     float depth = dsum > 1e-5 ? dw / dsum : 1e4;
-    vec3 v = (eye + rd * depth - prevEye) * prevCam;
+    vec3 v = ((eye - prevEye) + rd * depth) * prevCam;
     vec2 huv = (v.xy / (max(v.z, 1e-4) * prevTanF) * res.y + res) / (2. * res);
     vec4 old = textureLod(history, huv, 0.);
     vec3 df = old.rgb - col;
@@ -329,61 +332,16 @@ void main() {
     c = mix(c, c * c * (3. - 2. * c), .3); // a touch more contrast: deeper space between the clouds
     vec2 d = uv - .5;
     c *= 1. - .4 * dot(d, d);              // and a soft vignette
-    float grain = fract(52.982 * fract(dot(gl_FragCoord.yx, vec2(.06711056, .00583715)))) - .5;
+    vec3 p = fract(gl_FragCoord.xyx * .1031);
+    p += dot(p, p.yzx + 33.33);
+    float grain = fract((p.x + p.y) * p.z) - .5;
     frag = vec4(c + grain * .008, 1.);
 }`;
 
-const NEB2_VERT = '#version 300 es\nvoid main() { gl_Position = vec4(gl_VertexID == 1 ? 3. : -1., gl_VertexID == 2 ? 3. : -1., 0., 1.); }';
-const nebula2 = { cv: document.createElement('canvas'), t: Math.random() * 2000, seq: 0 }; // start somewhere new each time
+const nebula2 = { t: Math.random() * 2000, seq: 0 }; // start somewhere new each time
 
-function neb2Program(gl, frag) {
-    const pr = gl.createProgram();
-    for (const [type, src] of [[gl.VERTEX_SHADER, NEB2_VERT], [gl.FRAGMENT_SHADER, frag]]) {
-        const s = gl.createShader(type);
-        gl.shaderSource(s, src);
-        gl.compileShader(s);
-        if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw Error('Nebula II shader: ' + gl.getShaderInfoLog(s));
-        gl.attachShader(pr, s);
-    }
-    gl.linkProgram(pr);
-    if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw Error('Nebula II: ' + gl.getProgramInfoLog(pr));
-    const us = [];
-    for (let i = 0; i < gl.getProgramParameter(pr, gl.ACTIVE_UNIFORMS); i++) {
-        const { name, type } = gl.getActiveUniform(pr, i);
-        us.push([name, type, gl.getUniformLocation(pr, name)]);
-    }
-    return values => { // sets every active uniform; samplers take texture units
-        gl.useProgram(pr);
-        for (const [n, type, loc] of us) {
-            const v = values[n];
-            if (v === undefined) throw Error('Nebula II: missing uniform ' + n);
-            if (type === gl.FLOAT) gl.uniform1f(loc, v);
-            else if (type === gl.FLOAT_VEC2) gl.uniform2fv(loc, v);
-            else if (type === gl.FLOAT_VEC3) gl.uniform3fv(loc, v);
-            else if (type === gl.FLOAT_MAT3) gl.uniformMatrix3fv(loc, false, v);
-            else gl.uniform1i(loc, v);
-        }
-    };
-}
-
-async function neb2Init(N) {
-    // The frame is copied to the page canvas right after it is drawn, so the drawing buffer need not be kept
-    const gl = N.cv.getContext('webgl2', { alpha: false, depth: false, antialias: false, powerPreference: 'high-performance' });
-    if (!gl) throw Error('Nebula II needs WebGL 2, which this browser has turned off.');
-    const res = await fetch(new URL('vendor/cloud-lab/engine/cells.dat', document.baseURI));
-    if (!res.ok) throw Error('Nebula II could not load its noise volume.');
-    const cells = new Uint8Array(await res.arrayBuffer());
-    const tex = (unit, target, mips, wrap) => {
-        const t = gl.createTexture();
-        gl.activeTexture(gl.TEXTURE0 + unit);
-        gl.bindTexture(target, t);
-        gl.texParameteri(target, gl.TEXTURE_MIN_FILTER, mips ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
-        gl.texParameteri(target, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        for (const w of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T, gl.TEXTURE_WRAP_R]) gl.texParameteri(target, w, wrap);
-        return t;
-    };
-    tex(0, gl.TEXTURE_3D, false, gl.REPEAT); // the noise volume tiles, so the nebula never ends
-    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, 96, 96, 96, 0, gl.RGBA, gl.UNSIGNED_BYTE, cells);
+function neb2Init(N, tex) {
+    const gl = N.gl;
     // The nebula volume around the flight path, baked a few slices at a time ahead of the camera (see NEB2_VOL). Its slices
     // are reused in a ring, so it wraps along z.
     const V = NEB2_VOL;
@@ -391,22 +349,8 @@ async function neb2Init(N) {
     gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.REPEAT);
     gl.texStorage3D(gl.TEXTURE_3D, 1, gl.RGBA8, V.nx, V.ny, V.nz);
     N.bakeFb = gl.createFramebuffer();
-    N.bake = neb2Program(gl, NEB2_BAKE);
+    N.bake = nebulaProgram(gl, NEB2_BAKE);
     N.baked = null; // the next slice to bake, in slices along z from the origin
-    N.targets = [0, 1].map(() => {
-        const fb = gl.createFramebuffer(), t = tex(1, gl.TEXTURE_2D, true, gl.CLAMP_TO_EDGE);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t, 0);
-        return { fb, t };
-    });
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.disable(gl.DITHER);
-    // Half floats keep faint gas from banding as frames accumulate, and keep the depth in alpha precise; 8 bits otherwise
-    N.half = !!gl.getExtension('EXT_color_buffer_float');
-    N.gl = gl;
-    N.trace = neb2Program(gl, NEB2_TRACE);
-    N.finish = neb2Program(gl, NEB2_FINISH);
-    N.size = '';
 }
 
 // Same path as pathAt in the shader
@@ -424,36 +368,6 @@ function neb2Camera(t) {
     const roll = 0.15 * Math.sin(t * 0.023), worldUp = [Math.sin(roll), Math.cos(roll), 0];
     const r = norm(cross(worldUp, f)), up = cross(f, r);
     return { eye, cam: [...r, ...up, ...f] }; // columns: right, up, forward
-}
-
-// Auto resolution: when frames come slower than about 45 a second, render fewer pixels; step back up while they come fast,
-// but not to the scale that was last too slow until a good while has passed. Scales move in steps of 5%, so small
-// changes don't restart the accumulation every time.
-function neb2Scale(N, dt) {
-    const q = v => Math.round(v * 20) / 20, max = q(num('nebula2Detail') / 100);
-    if (!document.getElementById('nebula2Auto').checked) return max;
-    if (!N.auto || dt > 0.25) { // first frame, or back from a pause: start over from the last scale
-        N.auto = Math.min(N.auto ?? max, max);
-        N.ft = 1 / 60;
-        N.wait = 0.5;
-        return N.auto;
-    }
-    N.ft += (dt - N.ft) * 0.1;
-    N.wait -= dt;
-    N.ceil = Math.min(max, (N.ceil ?? max) + dt * 0.001);
-    N.auto = Math.min(N.auto, max);
-    if (N.wait > 0) return N.auto;
-    const slow = 1 / 45, fast = 1 / 57; // a 50 Hz display sits between the two and is left alone
-    if (N.ft > slow && N.auto > 0.3) {
-        N.ceil = N.auto - 0.05;
-        const cut = Math.min(0.95, Math.max(0.7, Math.sqrt(slow * 0.9 / N.ft))); // the cost goes with the pixel count
-        N.auto = Math.max(0.3, Math.min(N.auto - 0.05, q(N.auto * cut)));
-        N.wait = 1;
-    } else if (N.ft < fast && N.auto + 0.05 <= Math.min(max, N.ceil) + 1e-6) {
-        N.auto = q(N.auto + 0.05);
-        N.wait = 2;
-    }
-    return N.auto;
 }
 
 // Bakes the volume up to the slices the camera will need, at most `max` slices this frame. While flying, pass `rows`
@@ -489,31 +403,22 @@ function neb2Bake(N, eyeZ, max, rows) {
 
 function drawNebula2(color) {
     const N = nebula2;
-    N.load ??= neb2Init(N).then(() => { N.ready = true; }, err => { console.error(err); N.error = err.message; });
-    if (!N.ready) return cloudMessage(N.error ?? 'Lighting the nebula…');
+    if (!prepareNebula(N, NEB2_TRACE, NEB2_FINISH, 2, neb2Init)) return;
     const gl = N.gl, dt = frameDt(N);
     // The first fill of the volume takes a moment: bake it in pieces, with the time stopped, behind the message
     if (!N.filled) {
         N.filled = neb2Bake(N, neb2Camera(N.t).eye[2], 32);
         if (!N.filled) return cloudMessage('Lighting the nebula…');
     }
-    N.t += dt * num('nebula2Speed');
+    const speed = num('nebula2Speed');
+    N.t += dt * speed;
 
-    const now = performance.now(), scale = neb2Scale(N, (now - (N.wall ?? now)) / 1000);
-    N.wall = now;
-    const w = Math.max(1, Math.round(width * scale)), h = Math.max(1, Math.round(height * scale));
-    if (N.cv.width !== w || N.cv.height !== h) { N.cv.width = w; N.cv.height = h; }
-    if (N.size !== w + 'x' + h) {
-        gl.activeTexture(gl.TEXTURE1);
-        for (const { t } of N.targets) {
-            gl.bindTexture(gl.TEXTURE_2D, t);
-            if (N.half) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, w, h, 0, gl.RGBA, gl.HALF_FLOAT, null);
-            else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
-        }
-        N.size = w + 'x' + h;
-        N.seq = 0;
-    }
-    let P = NEB2_PALETTES[document.getElementById('nebula2Colors').value];
+    const [w, h] = resizeNebula(N, 'nebula2');
+    const palette = document.getElementById('nebula2Colors').value;
+    const spikes = document.getElementById('nebula2Spikes').value;
+    const style = (palette === 'base' ? color : palette) + spikes;
+    if (style !== N.style) { N.style = style; N.seq = 0; }
+    let P = NEB2_PALETTES[palette];
     if (!P) {
         const c = hexToRgb(color), b = [c.r / 255, c.g / 255, c.b / 255];
         P = { ha: b, o3: b.map(v => 0.4 + 0.6 * v), s2: b.map(v => 0.6 * v), ref: b.map(v => 0.2 + 0.6 * v) };
@@ -523,28 +428,21 @@ function drawNebula2(color) {
     const V = NEB2_VOL;
     const prev = N.seq > 0 && N.prev ? N.prev : { ...view, tanF };
     const write = N.targets[N.seq % 2], read = N.targets[1 - (N.seq % 2)];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, write.fb);
-    gl.viewport(0, 0, w, h);
+    // At speed zero, let the history converge and then display the same image.
+    N.still = speed || !N.seq ? 0 : N.still + 1;
+    if (N.still >= 32) return presentNebula(N, read);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, read.t);
-    N.trace({
+    traceNebula(N, write, {
         cells: 0, history: 1, vol: 2, res: [w, h],
         boxMin: [V.x0, V.y0], boxSize: [V.nx * V.vox, V.ny * V.vox], zWrap: V.nz * V.vox,
         zLo: (N.baked - V.nz + 1) * V.vox, zHi: (N.baked - 1) * V.vox, // the slices baked so far
-        // a quarter pixel either way at most: enough to smooth the gas's edges, too little to show as a shake
-        subpixel: [(((N.seq * 0.754877666) % 1) - 0.5) * 0.5, (((N.seq * 0.56984029) % 1) - 0.5) * 0.5], jitterSeq: (N.seq * 0.61803398875) % 1,
+        jitterSeq: (N.seq * 0.61803398875) % 1,
         eye: view.eye, cam: view.cam, tanF, prevEye: prev.eye, prevCam: prev.cam, prevTanF: prev.tanF,
         blend: N.seq > 0 ? 0.85 : 0, cHa: P.ha, cO3: P.o3, cS2: P.s2, cRef: P.ref,
-        spikes: { webb: 6, hubble: 4, none: 0 }[document.getElementById('nebula2Spikes').value], exposure: 1.2,
+        spikes: { webb: 6, hubble: 4, none: 0 }[spikes], exposure: 1.2,
     });
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-    gl.bindTexture(gl.TEXTURE_2D, write.t);
-    gl.generateMipmap(gl.TEXTURE_2D);
-    N.finish({ img: 1, res: [w, h] });
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
     N.prev = { ...view, tanF };
     N.seq++;
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(N.cv, 0, 0, width, height);
+    presentNebula(N, write);
 }

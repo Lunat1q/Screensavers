@@ -9,7 +9,7 @@ const DRAW = {
     win11: drawWin11Update, matrix: drawMatrix, neon: drawNeon, fireworks: drawFireworks, bouncing: drawBouncing,
     synthwave: drawSynthwave, tunnel: drawTunnel, ripples: drawRipples, aurora: drawAurora, plasma: drawPlasma,
     galaxy: drawGalaxy, julia: drawJuliaSet, mandelbrot: drawMandelbrot, phoenix: drawPhoenix, lightning: drawLightning,
-    pipes: drawPipes, attractor: drawAttractor, silk: drawSilk, blackhole: drawHole, nebula: drawNebula, nebula2: drawNebula2,
+    pipes: drawPipes, attractor: drawAttractor, silk: drawSilk, blackhole: drawHole, nebula: drawNebula, nebula2: drawNebula2, nebula3: drawNebula3,
     ocean: drawOcean, clouds: drawClouds, mandelbulb: drawBulb, star: drawStar, mesh: drawMesh, maze: drawMaze, burnin: drawBurnin,
 };
 

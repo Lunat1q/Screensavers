@@ -389,6 +389,7 @@
             <option value="blackhole">Black Hole</option>
             <option value="nebula">Nebula</option>
             <option value="nebula2">Nebula II</option>
+            <option value="nebula3">Nebula III</option>
             <option value="ocean">Ocean</option>
             <option value="clouds">Clouds</option>
             <option value="star">Star</option>
@@ -416,6 +417,7 @@
             <div class="card" data-value="plasma"><span class="card-icon">🔮</span><span class="card-name">Plasma</span></div>
             <div class="card" data-value="aurora"><span class="card-icon">🌈</span><span class="card-name">Aurora</span></div>
             <div class="card" data-value="mesh" title="Based on github.com/Lunat1q/Meshy. Set Base Color to white for the original full-RGB look."><span class="card-icon">🕸️</span><span class="card-name">Mesh</span></div>
+            <div class="card" data-value="ripples"><span class="card-icon">💧</span><span class="card-name">Ripples</span></div>
             <div class="card-category">Fractals</div>
             <div class="card" data-value="julia"><span class="card-icon">🔷</span><span class="card-name">Julia Set</span></div>
             <div class="card" data-value="mandelbrot"><span class="card-icon">🪰</span><span class="card-name">Mandelbrot</span></div>
@@ -425,13 +427,13 @@
             <div class="card-category">Scenes</div>
             <div class="card" data-value="synthwave"><span class="card-icon">🌅</span><span class="card-name">Synthwave</span></div>
             <div class="card" data-value="tunnel"><span class="card-icon">◎</span><span class="card-name">Cyber Tunnel</span></div>
-            <div class="card" data-value="ripples"><span class="card-icon">💧</span><span class="card-name">Ripples</span></div>
             <div class="card" data-value="maze" title="Based on github.com/Lunat1q/MazeX. Set Base Color to lime for the original look."><span class="card-icon">🧩</span><span class="card-name">Maze</span></div>
             <div class="card" data-value="lightning"><span class="card-icon">⚡</span><span class="card-name">Lightning</span></div>
             <div class="card" data-value="pipes"><span class="card-icon">🔧</span><span class="card-name">3D Pipes</span></div>
             <div class="card" data-value="blackhole"><span class="card-icon">🕳️</span><span class="card-name">Black Hole</span></div>
             <div class="card" data-value="nebula"><span class="card-icon">🌠</span><span class="card-name">Nebula</span></div>
             <div class="card" data-value="nebula2"><span class="card-icon">💫</span><span class="card-name">Nebula II</span></div>
+            <div class="card" data-value="nebula3"><span class="card-icon">🪐</span><span class="card-name">Nebula III</span></div>
             <div class="card" data-value="ocean"><span class="card-icon">⛵</span><span class="card-name">Ocean</span></div>
             <div class="card" data-value="clouds" title="Rendered by Cloud Lab (github.com/lovisdotio/cloud-lab) by Lovis Odin"><span class="card-icon">☁️</span><span class="card-name">Clouds</span></div>
             <div class="card" data-value="star"><span class="card-icon">☀️</span><span class="card-name">Star</span></div>
@@ -1021,6 +1023,43 @@
         <p class="hint">Auto resolution lowers the resolution while frames run slow and raises it back, up to Resolution %, when they run fast again.</p>
     </div>
 
+    <!-- Nebula III -->
+    <div id="settings-nebula3" class="setting-group">
+        <div class="setting-row">
+            <label for="nebula3Speed">Speed</label>
+            <input type="range" id="nebula3Speed" min="0" max="3" step="0.25" value="1">
+            <span class="val" data-for="nebula3Speed"></span>
+        </div>
+        <div class="setting-row">
+            <label for="nebula3Colors">Colors</label>
+            <select id="nebula3Colors">
+                <option value="ember">Ember &amp; Ice</option>
+                <option value="orchid">Orchid</option>
+                <option value="base">Base Color</option>
+            </select>
+        </div>
+        <div class="setting-row">
+            <label for="nebula3Spikes">Star Spikes</label>
+            <select id="nebula3Spikes">
+                <option value="webb">Webb (6)</option>
+                <option value="hubble">Hubble (4)</option>
+                <option value="none">None</option>
+            </select>
+        </div>
+        <div class="setting-row">
+            <label for="nebula3Detail">Resolution %</label>
+            <input type="range" id="nebula3Detail" min="30" max="100" step="10" value="70">
+            <span class="val" data-for="nebula3Detail"></span>
+        </div>
+        <div class="setting-row">
+            <label>Options</label>
+            <span class="checks">
+                <label><input type="checkbox" id="nebula3Auto" checked>Auto resolution</label>
+            </span>
+        </div>
+        <p class="hint">Auto resolution adjusts the gas detail to keep the flight smooth. Stars stay at full resolution.</p>
+    </div>
+
     <!-- Ocean -->
     <div id="settings-ocean" class="setting-group">
         <div class="setting-row">
@@ -1321,7 +1360,9 @@
 <script src="js/nebula.js"></script>
 <script src="js/ocean.js"></script>
 <script src="js/clouds.js"></script>
+<script src="js/nebula-gl.js"></script>
 <script src="js/nebula2.js"></script>
+<script src="js/nebula3.js"></script>
 <script src="js/mandelbulb.js"></script>
 <script src="js/star.js"></script>
 <script src="js/main.js"></script>
